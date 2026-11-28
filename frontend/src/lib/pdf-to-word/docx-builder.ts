@@ -6,6 +6,110 @@ import type {
   WordPageSectionData,
 } from "@/lib/pdf-to-word/types";
 
+function rowsLookLikeRepeatedHeader(
+  baseHeader: string[],
+  candidateRow: string[]
+): boolean {
+  if (baseHeader.length !== candidateRow.length) return false;
+  const wordsA = baseHeader
+    .flatMap((c) => c.toUpperCase().replace(/[^A-ZÁÉÍÓÚÑ0-9]+/g, " ").trim().split(/\s+/))
+    .filter((w) => w.length >= 2);
+  const wordsB = candidateRow
+    .flatMap((c) => c.toUpperCase().replace(/[^A-ZÁÉÍÓÚÑ0-9]+/g, " ").trim().split(/\s+/))
+    .filter((w) => w.length >= 2);
+  if (wordsA.length === 0 || wordsB.length === 0) return false;
+
+  const setA = new Set(wordsA);
+  const setB = new Set(wordsB);
+  let overlap = 0;
+  for (const w of setB) {
+    if (setA.has(w)) overlap++;
+  }
+  const similarity = overlap / Math.max(setA.size, setB.size);
+  return similarity >= 0.55;
+}
+
+function colWidthsMatch(a?: number[], b?: number[]): boolean {
+  if (!a || !b) return true;
+  if (a.length !== b.length) return false;
+  return a.every((w, idx) => Math.abs(w - b[idx]) <= 0.055);
+}
+
+/**
+ * Merges consecutive multi-page tables that share identical page dimensions, orientation,
+ * column count, and proportional column widths into ONE continuous Word table with native
+ * Repeat Header Row (<w:tblHeader/>) — stripping repeated PDF header rows and orphan
+ * header-only trailing pages automatically (works generically for any PDF).
+ */
+export function mergeContinuousTablesAcrossSections(
+  pages: WordPageSectionData[]
+): WordPageSectionData[] {
+  const merged: WordPageSectionData[] = [];
+
+  for (const page of pages) {
+    const prev = merged[merged.length - 1];
+    const prevLastIdx = prev ? prev.blocks.length - 1 : -1;
+    const prevLast = prevLastIdx >= 0 ? prev.blocks[prevLastIdx] : null;
+    const currFirst = page.blocks[0] ?? null;
+
+    const samePageGeometry =
+      prev !== undefined &&
+      prev.strategy !== "visual-page" &&
+      page.strategy !== "visual-page" &&
+      prev.orientation === page.orientation &&
+      Math.abs(prev.pageWidthPt - page.pageWidthPt) <= 8 &&
+      Math.abs(prev.pageHeightPt - page.pageHeightPt) <= 8;
+
+    const canMergeTable =
+      samePageGeometry &&
+      prevLast !== null &&
+      prevLast.type === "table" &&
+      currFirst !== null &&
+      currFirst.type === "table" &&
+      prevLast.rows.length > 0 &&
+      currFirst.rows.length > 0 &&
+      prevLast.rows[0].length === currFirst.rows[0].length &&
+      colWidthsMatch(prevLast.colWidthsRatio, currFirst.colWidthsRatio);
+
+    if (canMergeTable && prevLast?.type === "table" && currFirst?.type === "table") {
+      const isRepeatedHdr =
+        Boolean(prevLast.hasHeader ?? true) &&
+        rowsLookLikeRepeatedHeader(prevLast.rows[0], currFirst.rows[0]);
+      const rowsToAppend = isRepeatedHdr ? currFirst.rows.slice(1) : currFirst.rows;
+      const baseRowOffset = prevLast.rows.length;
+
+      prevLast.rows = [...prevLast.rows, ...rowsToAppend];
+      if (currFirst.merges && currFirst.merges.length > 0) {
+        const shift = isRepeatedHdr ? baseRowOffset - 1 : baseRowOffset;
+        const shiftedMerges = currFirst.merges
+          .filter((m) => !(isRepeatedHdr && m.startRow === 0))
+          .map((m) => ({
+            ...m,
+            startRow: m.startRow + shift,
+            endRow: m.endRow + shift,
+          }));
+        prevLast.merges = [...(prevLast.merges ?? []), ...shiftedMerges];
+      }
+
+      // If the continuation page had any blocks after the table (e.g. closing notes), keep them right after
+      if (page.blocks.length > 1) {
+        prev.blocks.push(...page.blocks.slice(1));
+      }
+      continue;
+    }
+
+    // Clone shallowly so caller input isn't mutated unexpectedly
+    merged.push({
+      ...page,
+      blocks: page.blocks.map((b) =>
+        b.type === "table" ? { ...b, rows: [...b.rows] } : b
+      ),
+    });
+  }
+
+  return merged;
+}
+
 /** Strips XML 1.0 illegal control characters so Microsoft Word always opens the DOCX cleanly. */
 export function sanitizeXmlText(input: string): string {
   return input.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, "");
@@ -64,7 +168,9 @@ export async function buildWordDocumentBlob(
     return AlignmentType.LEFT;
   };
 
-  const sections = pages.map((pageData, idx) => {
+  const normalizedPages = mergeContinuousTablesAcrossSections(pages);
+
+  const sections = normalizedPages.map((pageData, idx) => {
     const isVisualOnlyPage =
       pageData.strategy === "visual-page" &&
       pageData.blocks.length === 1 &&

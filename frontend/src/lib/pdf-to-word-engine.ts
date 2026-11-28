@@ -269,8 +269,6 @@ export async function convertPdfToWordClientSide(
   const visualPages: number[] = [];
   const pageDecisions: PageConversionDecision[] = [];
   const pageSections: WordPageSectionData[] = [];
-  // Carries header row across consecutive pages when a multi-page table continues without repeating its header
-  let lastTableHeader: { colCount: number; headerRow: string[] } | null = null;
 
   try {
     for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
@@ -434,47 +432,11 @@ export async function convertPdfToWordClientSide(
 
             if (te.reliable) {
               if (te.rows.length > 0 && (te.rows[0]?.length ?? 0) >= 2) {
-                const colCount = te.rows[0].length;
-                let finalRows = te.rows;
-                let hasHeader = te.hasHeader;
-
-                const firstRowWords = new Set(
-                  finalRows[0].flatMap((c) => c.toUpperCase().split(/\s+/).filter(Boolean))
-                );
-                const prevHeaderWords = lastTableHeader
-                  ? lastTableHeader.headerRow.flatMap((c) =>
-                      c.toUpperCase().split(/\s+/).filter(Boolean)
-                    )
-                  : [];
-                const sharedHeaderWords = prevHeaderWords.filter((w) =>
-                  firstRowWords.has(w)
-                ).length;
-                const looksLikeRepeatedHeader =
-                  prevHeaderWords.length > 0 &&
-                  sharedHeaderWords / prevHeaderWords.length >= 0.45;
-                const row0HasNumbers = finalRows[0].some((c) => /\d/.test(c));
-                const prevHeaderHasNumbers = lastTableHeader
-                  ? lastTableHeader.headerRow.some((c) => /\d/.test(c))
-                  : false;
-                const isContinuationDataRow =
-                  Boolean(lastTableHeader) &&
-                  lastTableHeader!.colCount === colCount &&
-                  !looksLikeRepeatedHeader &&
-                  (!hasHeader || (row0HasNumbers && !prevHeaderHasNumbers));
-
-                if (isContinuationDataRow && lastTableHeader) {
-                  // Continuation page of a multi-page table without repeated header: prepend previous header!
-                  finalRows = [lastTableHeader.headerRow, ...finalRows];
-                  hasHeader = true;
-                } else if (hasHeader) {
-                  lastTableHeader = { colCount, headerRow: finalRows[0] };
-                }
-
                 pageBlocks.push({
                   type: "table",
                   y0: region.y0,
-                  rows: finalRows,
-                  hasHeader,
+                  rows: te.rows,
+                  hasHeader: te.hasHeader,
                   colAlignments: te.colAlignments,
                   colWidthsRatio: te.colWidthsRatio,
                 });

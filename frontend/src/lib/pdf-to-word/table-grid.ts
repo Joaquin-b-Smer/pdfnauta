@@ -301,8 +301,19 @@ export async function detectWordVectorGrids(page: PDFPageProxy): Promise<{
     const gridW = gridX1 - gridX0;
     if (gridW < 60) continue;
 
+    // Only accept genuine row dividers whose combined horizontal span at Y covers >= 45% of gridW
+    // (prevents short in-cell text underlines from slicing a single table row into two rows!)
+    const ySpanBins = new Map<number, number>();
+    for (const h of compH) {
+      const key = Math.round(h.y / 3) * 3;
+      ySpanBins.set(key, (ySpanBins.get(key) ?? 0) + (h.x1 - h.x0));
+    }
+    const validRowYs = compH
+      .filter((h) => (ySpanBins.get(Math.round(h.y / 3) * 3) ?? 0) >= gridW * 0.45)
+      .map((h) => h.y);
+
     const allRowYs = [
-      ...compH.map((h) => h.y),
+      ...validRowYs,
       Math.min(...compV.map((v) => v.y0)),
       Math.max(...compV.map((v) => v.y1)),
     ];

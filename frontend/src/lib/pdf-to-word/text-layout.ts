@@ -277,9 +277,8 @@ function buildVisualLines(tokens: PdfToken[], pageWidth: number): VisualLine[] {
         currX1 = it.x1;
       } else {
         const needsSpace =
-          gap >= spaceGapThreshold ||
           prevWasStandaloneMarker ||
-          (gap > -1 && !/^[.,;:!?)]/.test(cleaned));
+          (gap >= spaceGapThreshold && !/^[.,;:!?)/]/.test(cleaned) && !/\/$/.test(currText));
         currText += needsSpace ? ` ${cleaned}` : cleaned;
         currX1 = Math.max(currX1, it.x1);
       }
