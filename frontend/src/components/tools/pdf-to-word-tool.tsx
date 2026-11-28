@@ -11,6 +11,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Table2,
+  Image as ImageIcon,
 } from "lucide-react";
 import { FileDropzone } from "@/components/file-dropzone";
 import { Button } from "@/components/ui/button";
@@ -25,6 +26,7 @@ import { downloadBlob, formatBytes, stripExtension } from "@/lib/utils";
 export function PdfToWordTool() {
   const { consumePendingFile } = usePendingFile();
   const [file, setFile] = React.useState<File | null>(null);
+  const [preserveImages, setPreserveImages] = React.useState(true);
   const [forceOcr, setForceOcr] = React.useState(false);
 
   const [processing, setProcessing] = React.useState(false);
@@ -40,6 +42,8 @@ export function PdfToWordTool() {
     ocrPages: number;
     textPages: number;
     tablesDetected: number;
+    imagesEmbedded: number;
+    diagramsEmbedded: number;
   } | null>(null);
 
   const inFlightRef = React.useRef(false);
@@ -74,6 +78,7 @@ export function PdfToWordTool() {
     try {
       const converted = await convertPdfToWordClientSide(file, {
         forceOcr,
+        preserveImages,
         onProgress: setProgress,
       });
 
@@ -85,6 +90,8 @@ export function PdfToWordTool() {
         ocrPages: converted.ocrPages,
         textPages: converted.textPages,
         tablesDetected: converted.tablesDetected,
+        imagesEmbedded: converted.imagesEmbedded,
+        diagramsEmbedded: converted.diagramsEmbedded,
       });
 
       downloadBlob(converted.blob, outFilename);
@@ -158,6 +165,29 @@ export function PdfToWordTool() {
               Cambiar PDF
             </Button>
           </div>
+
+          {/* Preserve images & diagrams toggle */}
+          <label className="flex cursor-pointer items-start justify-between gap-4 rounded-xl border border-border bg-background/70 p-4 transition-colors hover:border-[#FACC15]/60">
+            <div className="flex items-start gap-3">
+              <ImageIcon className="mt-0.5 h-5 w-5 shrink-0 text-[#CA8A04] dark:text-[#FACC15]" />
+              <div>
+                <p className="text-sm font-bold text-foreground">
+                  Conservar imágenes, fotos y diagramas
+                </p>
+                <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                  Extrae imágenes incrustadas e ilustraciones técnicas respetando sus
+                  proporciones y posición en el orden de lectura del documento.
+                </p>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={preserveImages}
+              disabled={processing}
+              onChange={(e) => setPreserveImages(e.target.checked)}
+              className="mt-1 h-5 w-5 shrink-0 accent-[#FACC15]"
+            />
+          </label>
 
           {/* Smart Auto-OCR info + Force OCR toggle */}
           <label className="flex cursor-pointer items-start justify-between gap-4 rounded-xl border border-border bg-background/70 p-4 transition-colors hover:border-[#FACC15]/60">
@@ -261,6 +291,19 @@ export function PdfToWordTool() {
                         {result.tablesDetected} tabla
                         {result.tablesDetected === 1 ? "" : "s"} reconstruida
                         {result.tablesDetected === 1 ? "" : "s"}
+                      </span>
+                    )}
+                    {result.imagesEmbedded + result.diagramsEmbedded > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 font-semibold">
+                        <ImageIcon className="h-3 w-3" />
+                        {result.imagesEmbedded + result.diagramsEmbedded} gráfico
+                        {result.imagesEmbedded + result.diagramsEmbedded === 1
+                          ? ""
+                          : "s"}{" "}
+                        conservado
+                        {result.imagesEmbedded + result.diagramsEmbedded === 1
+                          ? ""
+                          : "s"}
                       </span>
                     )}
                   </div>
