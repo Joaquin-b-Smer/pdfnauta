@@ -3,32 +3,17 @@
 import type { PDFPageProxy } from "pdfjs-dist";
 import { getPdfJs } from "@/lib/pdf-client";
 import type { BoundingBox, VectorGridRegion } from "@/lib/pdf-to-excel/types";
+import type { OperatorComplexityStats } from "@/lib/pdf-to-word/page-classifier";
+import type {
+  CapturedWordGraphic,
+  DetectedGraphicBox,
+} from "@/lib/pdf-to-word/types";
 
 type Mat6 = [number, number, number, number, number, number];
 
-export interface DetectedGraphicBox extends BoundingBox {
-  kind: "image" | "diagram";
-  areaRatio: number;
-}
-
-export interface CapturedWordGraphic {
-  kind: "image" | "diagram";
-  y0: number;
-  y1: number;
-  x0: number;
-  x1: number;
-  data: Uint8Array;
-  format: "png" | "jpg";
-  /** Target width/height in Word 96-DPI pixels preserving exact original aspect ratio */
-  wordWidthPx: number;
-  wordHeightPx: number;
-  alignment: "left" | "center" | "right";
-}
-
-const MAX_WORD_IMG_WIDTH_PX = 590; // ~6.15 inches inside 0.75 in margins
-const MAX_WORD_IMG_HEIGHT_PX = 740; // ~7.7 inches max per image
-const RENDER_DPI = 170;
-const MAX_RENDER_SIDE_PX = 2400;
+const REGION_RENDER_DPI = 200;
+const FULL_PAGE_RENDER_DPI = 240;
+const MAX_RENDER_SIDE_PX = 2800;
 
 function multiplyMatrix(m1: Mat6, m2: Mat6): Mat6 {
   return [
@@ -63,24 +48,24 @@ function overlapRatio(inner: BoundingBox, outer: BoundingBox): number {
 
 /**
  * Computes Word 96-DPI pixel dimensions preserving the exact original aspect ratio
- * without ever stretching or deforming the image.
+ * within the target page's printable area (never stretching or overflowing).
  */
 export function computeProportionalWordSize(
   widthPt: number,
-  heightPt: number
+  heightPt: number,
+  maxWidthPt = 445,
+  maxHeightPt = 560
 ): { wordWidthPx: number; wordHeightPx: number } {
   const safeW = Math.max(1, widthPt);
   const safeH = Math.max(1, heightPt);
+  const maxW = Math.max(48, maxWidthPt * (96 / 72));
+  const maxH = Math.max(48, maxHeightPt * (96 / 72));
   const natW = safeW * (96 / 72);
   const natH = safeH * (96 / 72);
-  const scale = Math.min(
-    1,
-    MAX_WORD_IMG_WIDTH_PX / natW,
-    MAX_WORD_IMG_HEIGHT_PX / natH
-  );
+  const scale = Math.min(1, maxW / natW, maxH / natH);
   return {
-    wordWidthPx: Math.max(24, Math.round(natW * scale)),
-    wordHeightPx: Math.max(24, Math.round(natH * scale)),
+    wordWidthPx: Math.max(18, Math.round(natW * scale)),
+    wordHeightPx: Math.max(18, Math.round(natH * scale)),
   };
 }
 
@@ -97,14 +82,17 @@ export function inferHorizontalAlignment(
 }
 
 /**
- * Inspects a PDF page operator list to detect:
- * 1. Embedded raster images (JPEG, PNG, masks, inline images) with exact bounds.
- * 2. Clustered vector diagrams / illustrations (curves, arrows, shapes outside tables).
+ * Single-pass inspection of a PDF page's operator list returning BOTH:
+ * 1. Exact complexity stats for the page classifier.
+ * 2. Deduplicated & composition-merged graphic regions (raster images + vector diagrams/logos).
  */
-export async function detectPageGraphicRegions(
+export async function inspectPageGraphicsAndOperators(
   page: PDFPageProxy,
   tableGridRegions: VectorGridRegion[]
-): Promise<DetectedGraphicBox[]> {
+): Promise<{
+  opStats: OperatorComplexityStats;
+  graphics: DetectedGraphicBox[];
+}> {
   const pdfjs = await getPdfJs();
   const OPS = pdfjs.OPS;
   const vp = page.getViewport({ scale: 1 });
@@ -112,14 +100,19 @@ export async function detectPageGraphicRegions(
   const pageH = Math.max(1, vp.height);
   const pageArea = pageW * pageH;
 
-  const rawImages: DetectedGraphicBox[] = [];
-  const vectorPathBoxes: BoundingBox[] = [];
+  const rawImageBoxes: BoundingBox[] = [];
+  const vectorGraphicBoxes: BoundingBox[] = [];
+  let curvePathCount = 0;
+  let diagonalPathCount = 0;
+  let hLineCount = 0;
+  let vLineCount = 0;
+  let rectCount = 0;
 
   try {
     const opList = await page.getOperatorList();
     let ctm: Mat6 = [1, 0, 0, 1, 0, 0];
     const stack: Mat6[] = [];
-    const maxOps = Math.min(opList.fnArray.length, 65_000);
+    const maxOps = Math.min(opList.fnArray.length, 80_000);
 
     for (let i = 0; i < maxOps; i++) {
       const fn = opList.fnArray[i];
@@ -156,7 +149,8 @@ export async function detectPageGraphicRegions(
       } else if (
         fn === OPS.paintImageXObject ||
         fn === OPS.paintInlineImageXObject ||
-        fn === OPS.paintImageMaskXObject
+        fn === OPS.paintImageMaskXObject ||
+        fn === OPS.paintImageXObjectRepeat
       ) {
         const corners = [
           applyPoint(ctm, 0, 0),
@@ -173,15 +167,9 @@ export async function detectPageGraphicRegions(
         const w = x1 - x0;
         const h = y1 - y0;
 
-        if (w >= 28 && h >= 24) {
-          rawImages.push({
-            kind: "image",
-            x0,
-            y0,
-            x1,
-            y1,
-            areaRatio: Math.min(1, (w * h) / pageArea),
-          });
+        // Keep even small icons/badges (>= 14x14 pt) so icons never disappear!
+        if (w >= 14 && h >= 14) {
+          rawImageBoxes.push({ x0, y0, x1, y1 });
         }
       } else if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {
         const subOps: number[] = args[0] || [];
@@ -191,7 +179,8 @@ export async function detectPageGraphicRegions(
         let minY = Infinity;
         let maxX = -Infinity;
         let maxY = -Infinity;
-        let nonAxis = false;
+        let hasCurve = false;
+        let hasDiag = false;
         let cx = 0;
         let cy = 0;
 
@@ -213,24 +202,31 @@ export async function detectPageGraphicRegions(
           } else if (op === OPS.lineTo) {
             const nx = coords[ci++];
             const ny = coords[ci++];
-            if (Math.abs(nx - cx) > 3 && Math.abs(ny - cy) > 3) nonAxis = true;
+            const [ax, ay] = applyPoint(ctm, cx, cy);
+            const [bx, by] = applyPoint(ctm, nx, ny);
+            const dx = Math.abs(bx - ax);
+            const dy = Math.abs(by - ay);
+            if (dx > 8 && dy <= 1.5) hLineCount++;
+            else if (dy > 8 && dx <= 1.5) vLineCount++;
+            else if (dx > 3 && dy > 3) hasDiag = true;
             includePt(nx, ny);
             cx = nx;
             cy = ny;
           } else if (op === OPS.curveTo) {
-            nonAxis = true;
+            hasCurve = true;
             includePt(coords[ci++], coords[ci++]);
             includePt(coords[ci++], coords[ci++]);
             cx = coords[ci++];
             cy = coords[ci++];
             includePt(cx, cy);
           } else if (op === OPS.curveTo2 || op === OPS.curveTo3) {
-            nonAxis = true;
+            hasCurve = true;
             includePt(coords[ci++], coords[ci++]);
             cx = coords[ci++];
             cy = coords[ci++];
             includePt(cx, cy);
           } else if (op === OPS.rectangle) {
+            rectCount++;
             const rx = coords[ci++];
             const ry = coords[ci++];
             const rw = coords[ci++];
@@ -240,7 +236,10 @@ export async function detectPageGraphicRegions(
           }
         }
 
-        if (nonAxis && Number.isFinite(minX)) {
+        if (hasCurve) curvePathCount++;
+        if (hasDiag) diagonalPathCount++;
+
+        if ((hasCurve || hasDiag) && Number.isFinite(minX)) {
           const box: BoundingBox = {
             x0: Math.max(0, minX),
             y0: Math.max(0, minY),
@@ -249,51 +248,96 @@ export async function detectPageGraphicRegions(
           };
           const bw = box.x1 - box.x0;
           const bh = box.y1 - box.y0;
-          const insideTable = tableGridRegions.some((tg) => overlapRatio(box, tg) >= 0.5);
-          if (!insideTable && bw >= 6 && bh >= 6 && bw * bh < pageArea * 0.85) {
-            vectorPathBoxes.push(box);
+          if (bw >= 3 && bh >= 3 && bw * bh < pageArea * 0.85) {
+            vectorGraphicBoxes.push(box);
           }
         }
       }
     }
   } catch {
-    return [];
+    // Non-fatal: return empty graphic stats
   }
 
-  // Deduplicate overlapping raster images (e.g., alpha mask painted over image)
-  const dedupImages: DetectedGraphicBox[] = [];
-  for (const img of [...rawImages].sort((a, b) => b.areaRatio - a.areaRatio)) {
-    const covered = dedupImages.some((ex) => overlapRatio(img, ex) >= 0.8);
-    if (!covered) dedupImages.push(img);
-  }
+  // 1. Merge overlapping / overlaid raster images (e.g. photo + overlaid step badge or alpha mask)
+  // so related visual elements stay intact as ONE composition and never duplicate!
+  const mergedImages: DetectedGraphicBox[] = [];
+  if (rawImageBoxes.length > 0) {
+    const visited = new Array(rawImageBoxes.length).fill(false);
+    const mergePad = 5;
 
-  // Cluster non-axis vector paths into contiguous diagram/illustration regions
-  const diagrams: DetectedGraphicBox[] = [];
-  if (vectorPathBoxes.length >= 12) {
-    const visited = new Array(vectorPathBoxes.length).fill(false);
-    const pad = 18;
-
-    for (let i = 0; i < vectorPathBoxes.length; i++) {
+    for (let i = 0; i < rawImageBoxes.length; i++) {
       if (visited[i]) continue;
       visited[i] = true;
       const queue = [i];
       let count = 0;
-      let x0 = vectorPathBoxes[i].x0;
-      let y0 = vectorPathBoxes[i].y0;
-      let x1 = vectorPathBoxes[i].x1;
-      let y1 = vectorPathBoxes[i].y1;
+      let x0 = rawImageBoxes[i].x0;
+      let y0 = rawImageBoxes[i].y0;
+      let x1 = rawImageBoxes[i].x1;
+      let y1 = rawImageBoxes[i].y1;
 
       while (queue.length > 0) {
         const idx = queue.shift()!;
-        const curr = vectorPathBoxes[idx];
+        const curr = rawImageBoxes[idx];
         count++;
         x0 = Math.min(x0, curr.x0);
         y0 = Math.min(y0, curr.y0);
         x1 = Math.max(x1, curr.x1);
         y1 = Math.max(y1, curr.y1);
 
-        for (let j = 0; j < vectorPathBoxes.length; j++) {
-          if (!visited[j] && boxesOverlap(curr, vectorPathBoxes[j], pad)) {
+        for (let j = 0; j < rawImageBoxes.length; j++) {
+          if (!visited[j] && boxesOverlap(curr, rawImageBoxes[j], mergePad)) {
+            visited[j] = true;
+            queue.push(j);
+          }
+        }
+      }
+
+      const w = x1 - x0;
+      const h = y1 - y0;
+      if (w >= 16 && h >= 16) {
+        mergedImages.push({
+          kind: "image",
+          x0,
+          y0,
+          x1,
+          y1,
+          areaRatio: Math.min(1, (w * h) / pageArea),
+          memberCount: count,
+        });
+      }
+    }
+  }
+
+  // 2. Cluster non-axis vector paths outside clean tables into cohesive logos/diagrams
+  const outsideTableVectors = vectorGraphicBoxes.filter(
+    (vb) => !tableGridRegions.some((tg) => overlapRatio(vb, tg) >= 0.5)
+  );
+  const diagrams: DetectedGraphicBox[] = [];
+  if (outsideTableVectors.length >= 6) {
+    const visited = new Array(outsideTableVectors.length).fill(false);
+    const pad = 16;
+
+    for (let i = 0; i < outsideTableVectors.length; i++) {
+      if (visited[i]) continue;
+      visited[i] = true;
+      const queue = [i];
+      let count = 0;
+      let x0 = outsideTableVectors[i].x0;
+      let y0 = outsideTableVectors[i].y0;
+      let x1 = outsideTableVectors[i].x1;
+      let y1 = outsideTableVectors[i].y1;
+
+      while (queue.length > 0) {
+        const idx = queue.shift()!;
+        const curr = outsideTableVectors[idx];
+        count++;
+        x0 = Math.min(x0, curr.x0);
+        y0 = Math.min(y0, curr.y0);
+        x1 = Math.max(x1, curr.x1);
+        y1 = Math.max(y1, curr.y1);
+
+        for (let j = 0; j < outsideTableVectors.length; j++) {
+          if (!visited[j] && boxesOverlap(curr, outsideTableVectors[j], pad)) {
             visited[j] = true;
             queue.push(j);
           }
@@ -304,23 +348,35 @@ export async function detectPageGraphicRegions(
       const h = y1 - y0;
       const candidate: DetectedGraphicBox = {
         kind: "diagram",
-        x0: Math.max(0, x0 - 6),
-        y0: Math.max(0, y0 - 6),
-        x1: Math.min(pageW, x1 + 6),
-        y1: Math.min(pageH, y1 + 6),
+        x0: Math.max(0, x0 - 4),
+        y0: Math.max(0, y0 - 4),
+        x1: Math.min(pageW, x1 + 4),
+        y1: Math.min(pageH, y1 + 4),
         areaRatio: Math.min(1, (w * h) / pageArea),
+        memberCount: count,
       };
 
-      const alreadyCoveredByImage = dedupImages.some(
+      const coveredByImage = mergedImages.some(
         (img) => overlapRatio(candidate, img) >= 0.65
       );
-      if (count >= 12 && w >= 85 && h >= 65 && !alreadyCoveredByImage) {
+      if (count >= 6 && w >= 32 && h >= 22 && !coveredByImage) {
         diagrams.push(candidate);
       }
     }
   }
 
-  return [...dedupImages, ...diagrams].sort((a, b) => a.y0 - b.y0);
+  return {
+    opStats: {
+      rawImageBoxes,
+      vectorGraphicBoxes,
+      curvePathCount,
+      diagonalPathCount,
+      hLineCount,
+      vLineCount,
+      rectCount,
+    },
+    graphics: [...mergedImages, ...diagrams].sort((a, b) => a.y0 - b.y0),
+  };
 }
 
 function isCanvasMostlyBlank(canvas: HTMLCanvasElement): boolean {
@@ -348,17 +404,15 @@ function isCanvasMostlyBlank(canvas: HTMLCanvasElement): boolean {
     }
   }
 
-  return sampled === 0 || differing / sampled < 0.008;
+  return sampled === 0 || differing / sampled < 0.006;
 }
 
 async function canvasToGraphicBytes(
   canvas: HTMLCanvasElement,
-  kind: "image" | "diagram"
+  preferLosslessPng: boolean
 ): Promise<{ data: Uint8Array; format: "png" | "jpg" }> {
-  // Diagrams and compact figures stay razor-sharp as PNG; large photos use high-quality JPEG
-  const usePng = kind === "diagram" || Math.max(canvas.width, canvas.height) <= 450;
-  const mime = usePng ? "image/png" : "image/jpeg";
-  const quality = usePng ? undefined : 0.88;
+  const mime = preferLosslessPng ? "image/png" : "image/jpeg";
+  const quality = preferLosslessPng ? undefined : 0.91;
 
   const blob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
@@ -370,23 +424,25 @@ async function canvasToGraphicBytes(
 
   return {
     data: new Uint8Array(await blob.arrayBuffer()),
-    format: usePng ? "png" : "jpg",
+    format: preferLosslessPng ? "png" : "jpg",
   };
 }
 
 /**
- * Renders the PDF page once at crisp resolution and crops every detected image or
- * vector diagram region cleanly with exact aspect ratio preserved.
+ * Renders the PDF page once at crisp resolution (200 DPI) and crops every detected image,
+ * vector diagram, or visual table region cleanly with exact aspect ratio preserved.
  */
 export async function captureGraphicRegionsFromPage(
   page: PDFPageProxy,
-  regions: DetectedGraphicBox[]
+  regions: DetectedGraphicBox[],
+  maxPrintableWidthPt: number,
+  maxPrintableHeightPt: number
 ): Promise<CapturedWordGraphic[]> {
   if (regions.length === 0) return [];
 
   const baseVp = page.getViewport({ scale: 1 });
   const longest = Math.max(baseVp.width, baseVp.height, 1);
-  const scale = Math.min(RENDER_DPI / 72, MAX_RENDER_SIDE_PX / longest);
+  const scale = Math.min(REGION_RENDER_DPI / 72, MAX_RENDER_SIDE_PX / longest);
   const vp = page.getViewport({ scale });
 
   const pageCanvas = document.createElement("canvas");
@@ -415,7 +471,7 @@ export async function captureGraphicRegionsFromPage(
         Math.max(1, Math.ceil((reg.y1 - reg.y0) * scale))
       );
 
-      if (sw < 16 || sh < 16) continue;
+      if (sw < 12 || sh < 12) continue;
 
       const cropCanvas = document.createElement("canvas");
       cropCanvas.width = sw;
@@ -430,10 +486,16 @@ export async function captureGraphicRegionsFromPage(
 
         if (isCanvasMostlyBlank(cropCanvas)) continue;
 
-        const { data, format } = await canvasToGraphicBytes(cropCanvas, reg.kind);
+        const usePng =
+          reg.kind === "diagram" ||
+          reg.kind === "table-visual" ||
+          Math.max(sw, sh) <= 520;
+        const { data, format } = await canvasToGraphicBytes(cropCanvas, usePng);
         const { wordWidthPx, wordHeightPx } = computeProportionalWordSize(
           reg.x1 - reg.x0,
-          reg.y1 - reg.y0
+          reg.y1 - reg.y0,
+          maxPrintableWidthPt,
+          maxPrintableHeightPt
         );
 
         captured.push({
@@ -462,23 +524,62 @@ export async function captureGraphicRegionsFromPage(
 }
 
 /**
- * Captures an entire page (e.g. a full-page technical illustration or photograph)
- * as a clean proportional graphic ready to embed in DOCX.
+ * Renders an entire complex/visual PDF page at crisp high resolution (240 DPI, lossless PNG
+ * when text/diagrams are present) sized precisely to fit the Word page's printable box
+ * without clipping, stretching, or causing blank overflow pages.
  */
-export async function captureFullPageAsGraphic(
+export async function renderFullPageForWord(
   page: PDFPageProxy,
-  kind: "image" | "diagram" = "diagram"
+  printableWidthPt: number,
+  printableHeightPt: number,
+  preferLosslessPng = true
 ): Promise<CapturedWordGraphic | null> {
-  const vp = page.getViewport({ scale: 1 });
-  const results = await captureGraphicRegionsFromPage(page, [
-    {
-      kind,
+  const baseVp = page.getViewport({ scale: 1 });
+  const longest = Math.max(baseVp.width, baseVp.height, 1);
+  const scale = Math.min(FULL_PAGE_RENDER_DPI / 72, MAX_RENDER_SIDE_PX / longest);
+  const vp = page.getViewport({ scale });
+
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.floor(vp.width));
+  canvas.height = Math.max(1, Math.floor(vp.height));
+
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+
+  try {
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+
+    if (isCanvasMostlyBlank(canvas)) return null;
+
+    const { data, format } = await canvasToGraphicBytes(canvas, preferLosslessPng);
+    // Fit exact page ratio inside printable box with a 3px safety buffer against overflow
+    const safeW = Math.max(48, printableWidthPt * (96 / 72) - 4);
+    const safeH = Math.max(48, printableHeightPt * (96 / 72) - 4);
+    const aspect = baseVp.width / Math.max(1, baseVp.height);
+
+    let wordWidthPx = safeW;
+    let wordHeightPx = wordWidthPx / aspect;
+    if (wordHeightPx > safeH) {
+      wordHeightPx = safeH;
+      wordWidthPx = wordHeightPx * aspect;
+    }
+
+    return {
+      kind: "full-page",
       x0: 0,
       y0: 0,
-      x1: vp.width,
-      y1: vp.height,
-      areaRatio: 1,
-    },
-  ]);
-  return results[0] ?? null;
+      x1: baseVp.width,
+      y1: baseVp.height,
+      data,
+      format,
+      wordWidthPx: Math.max(32, Math.floor(wordWidthPx)),
+      wordHeightPx: Math.max(32, Math.floor(wordHeightPx)),
+      alignment: "center",
+    };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
