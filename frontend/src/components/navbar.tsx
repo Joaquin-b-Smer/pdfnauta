@@ -22,46 +22,65 @@ export function Navbar() {
 
   return (
     <header className="sticky top-0 z-40 w-full border-b border-border/80 bg-background/85 backdrop-blur-md">
-      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
+      <div className="mx-auto grid min-h-16 max-w-7xl grid-cols-[auto_1fr_auto] items-center gap-2 px-3 py-2 sm:gap-4 sm:px-6 md:grid-cols-[1fr_auto_1fr] lg:px-8">
+        {/* Left: Clickable JoApps PNG logo -> joapps.com.ar */}
+        <div className="justify-self-start">
+          <a
+            href="https://joapps.com.ar"
+            title="Volver a JoApps"
+            aria-label="Volver a JoApps"
+            className="group relative inline-flex shrink-0 items-center rounded-lg bg-zinc-950 px-2 py-1 transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] dark:bg-transparent dark:p-0"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/joapps-logo.png"
+              alt="JoApps"
+              width={1024}
+              height={266}
+              className="h-6 w-auto object-contain sm:h-8 md:h-9"
+            />
+            <span className="pointer-events-none absolute left-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-semibold text-foreground opacity-0 shadow-lg transition-opacity duration-150 group-hover:opacity-100 md:block">
+              Volver a JoApps
+            </span>
+          </a>
+        </div>
+
+        {/* Center: PDFNauta logo + V1.0 + by JoApps + subtitle */}
         <Link
           href="/"
           onClick={() => setMobileMenuOpen(false)}
-          className="group flex items-center gap-3 focus:outline-none"
+          className="group flex min-w-0 items-center justify-center gap-2 justify-self-center text-center focus:outline-none sm:gap-3"
         >
-          <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#FACC15] text-[#0A0A0A] shadow-md shadow-[#FACC15]/20 transition-transform duration-200 group-hover:scale-105">
-            <Compass className="h-5 w-5 stroke-[2.4]" />
+          <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#FACC15] text-[#0A0A0A] shadow-md shadow-[#FACC15]/20 transition-transform duration-200 group-hover:scale-105 sm:h-10 sm:w-10">
+            <Compass className="h-4 w-4 stroke-[2.4] sm:h-5 sm:w-5" />
           </div>
-          <div className="flex flex-col leading-none">
-            <div className="flex items-center gap-1.5">
-              <span className="text-lg font-extrabold tracking-tight text-foreground sm:text-xl">
+          <div className="flex min-w-0 flex-col items-center leading-none">
+            <div className="flex flex-wrap items-center justify-center gap-1 sm:gap-1.5">
+              <span className="text-base font-extrabold tracking-tight text-foreground sm:text-xl">
                 PDF<span className="text-[#EAB308] dark:text-[#FACC15]">Nauta</span>
               </span>
-              <Badge variant="local" className="text-[11px]">
+              <Badge variant="local" className="px-2 py-0.5 text-[10px] sm:px-2.5 sm:text-[11px]">
                 {APP_VERSION}
               </Badge>
-              <span className="hidden text-xs font-semibold text-muted-foreground xs:inline sm:inline">
+              <span className="hidden text-xs font-semibold text-muted-foreground sm:inline">
                 by <span className="text-foreground">JoApps</span>
               </span>
             </div>
-            <span className="mt-0.5 hidden text-[11px] text-muted-foreground sm:inline">
+            <span className="mt-0.5 text-[10px] font-semibold text-muted-foreground sm:hidden">
+              by <span className="text-foreground">JoApps</span>
+            </span>
+            <span className="mt-0.5 hidden text-[11px] text-muted-foreground sm:block">
               {t.navbar.tagline}
             </span>
           </div>
         </Link>
 
-        {/* Desktop right controls: Beta badge -> Back to JoApps -> ES | EN pill -> Theme action */}
-        <div className="hidden items-center gap-3 md:flex">
-          <Badge variant="beta" className="py-1 text-xs">
+        {/* Right: Desktop controls */}
+        <div className="hidden items-center gap-2.5 justify-self-end md:flex lg:gap-3">
+          <Badge variant="beta" className="hidden py-1 text-xs xl:inline-flex">
             <Sparkles className="h-3.5 w-3.5 shrink-0" />
             <span>{t.navbar.betaFull}</span>
           </Badge>
-
-          <a
-            href="https://joapps.com.ar"
-            className="inline-flex items-center whitespace-nowrap rounded-xl border border-border bg-card/80 px-3 py-1.5 text-xs font-semibold text-muted-foreground transition-colors hover:border-[#FACC15]/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15]"
-          >
-            ← Volver a JoApps
-          </a>
 
           <LanguageToggle />
 
@@ -82,13 +101,8 @@ export function Navbar() {
           </Button>
         </div>
 
-        {/* Mobile right controls: compact menu button */}
-        <div className="flex items-center gap-2 md:hidden">
-          <Badge variant="beta" className="py-1 text-[11px]">
-            <Sparkles className="h-3 w-3 shrink-0" />
-            <span>{t.navbar.betaShort}</span>
-          </Badge>
-
+        {/* Right: Mobile compact menu button */}
+        <div className="flex items-center justify-self-end md:hidden">
           <Button
             type="button"
             variant="outline"
@@ -107,20 +121,20 @@ export function Navbar() {
         </div>
       </div>
 
-      {/* Mobile quick back-to-JoApps strip aligned right inside header */}
-      <div className="flex justify-end border-t border-border/50 px-4 py-1.5 md:hidden">
-        <a
-          href="https://joapps.com.ar"
-          className="inline-flex items-center whitespace-nowrap rounded-lg border border-border bg-card/80 px-2.5 py-1 text-xs font-semibold text-muted-foreground transition-colors hover:border-[#FACC15]/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15]"
-        >
-          ← Volver a JoApps
-        </a>
-      </div>
-
-      {/* Mobile collapsible dropdown menu: links -> ES | EN pill -> theme/CTA */}
+      {/* Mobile collapsible dropdown menu */}
       {mobileMenuOpen && (
         <div className="border-t border-border/80 bg-background/95 px-4 py-4 backdrop-blur-md md:hidden">
           <div className="mx-auto flex max-w-7xl flex-col gap-3">
+            <div className="flex items-center justify-between gap-2 px-1">
+              <span className="text-[11px] text-muted-foreground">
+                {t.navbar.tagline}
+              </span>
+              <Badge variant="beta" className="shrink-0 py-1 text-[11px]">
+                <Sparkles className="h-3 w-3 shrink-0" />
+                <span>{t.navbar.betaShort}</span>
+              </Badge>
+            </div>
+
             <Link
               href="/"
               onClick={() => setMobileMenuOpen(false)}
