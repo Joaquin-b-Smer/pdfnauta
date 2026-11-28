@@ -33,6 +33,8 @@ export async function loadPdfJsDocument(
   const loadingTask = pdfjs.getDocument({
     data,
     password,
+    cMapUrl: "/cmaps/",
+    cMapPacked: true,
     useSystemFonts: true,
     isEvalSupported: false,
   });

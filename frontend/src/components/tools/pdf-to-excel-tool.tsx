@@ -51,7 +51,8 @@ const METHOD_LABELS: Record<ExtractionMethod, string> = {
   "vector-grid": "Líneas y bordes vectoriales",
   geometric: "Reconstrucción geométrica",
   ocr: "OCR local (Tesseract)",
-  hybrid: "Combinado (Digital + OCR)",
+  "ocr-grid": "Grilla escaneada (OCR)",
+  hybrid: "Híbrido (Digital + OCR)",
 };
 
 const COL_TYPE_LABELS: Record<CellDataType, string> = {
@@ -430,14 +431,16 @@ export function PdfToExcelTool() {
 
               <div className="rounded-xl border border-border bg-background/70 px-3.5 py-2.5">
                 <span className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  Páginas procesadas
+                  Páginas y regiones
                 </span>
                 <span className="mt-0.5 block text-xs font-bold text-foreground sm:text-sm">
-                  {result.pageCount}{" "}
-                  <span className="font-normal text-muted-foreground">
-                    ({result.digitalPages} digital
-                    {result.scannedPages > 0 ? ` • ${result.scannedPages} OCR` : ""})
-                  </span>
+                  {result.pageCount} pág. • {result.regionsDetected} regiones
+                  {result.ocrRegionsProcessed > 0 && (
+                    <span className="font-normal text-muted-foreground">
+                      {" "}
+                      ({result.ocrRegionsProcessed} OCR)
+                    </span>
+                  )}
                 </span>
               </div>
 
@@ -467,6 +470,18 @@ export function PdfToExcelTool() {
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Document-level hybrid notices (e.g. diagrams skipped, duplicates filtered) */}
+          {result && result.warnings.length > 0 && tables.length > 0 && (
+            <div className="space-y-1.5 rounded-xl border border-border bg-secondary/35 px-3.5 py-2.5 text-xs text-muted-foreground">
+              {result.warnings.map((w, idx) => (
+                <div key={idx} className="flex items-start gap-2">
+                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#CA8A04] dark:text-[#FACC15]" />
+                  <span>{w}</span>
+                </div>
+              ))}
             </div>
           )}
 

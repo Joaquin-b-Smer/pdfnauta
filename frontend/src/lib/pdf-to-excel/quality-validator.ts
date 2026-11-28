@@ -16,6 +16,7 @@ export function validateExtractedTable(params: {
   method: ExtractionMethod;
   raggedRowCount: number;
   ocrWordConfidences: number[];
+  hybridDuplicatesFiltered?: number;
 }): TableQualityReport {
   const {
     rows,
@@ -24,6 +25,7 @@ export function validateExtractedTable(params: {
     method,
     raggedRowCount,
     ocrWordConfidences,
+    hybridDuplicatesFiltered = 0,
   } = params;
 
   const issues: QualityIssue[] = [];
@@ -47,6 +49,15 @@ export function validateExtractedTable(params: {
   const columnConsistency =
     totalRows > 0 ? Math.max(0, 1 - raggedRowCount / totalRows) : 0;
 
+  if (hybridDuplicatesFiltered > 0) {
+    issues.push({
+      code: "hybrid_duplicates_filtered",
+      severity: "info",
+      count: hybridDuplicatesFiltered,
+      message: `Sistema anti-duplicación: se filtraron ${hybridDuplicatesFiltered} texto${hybridDuplicatesFiltered === 1 ? "" : "s"} superpuesto${hybridDuplicatesFiltered === 1 ? "" : "s"} entre capa digital e imagen OCR.`,
+    });
+  }
+
   // 1. Ragged rows (before normalization)
   if (raggedRowCount > 0) {
     const ratio = raggedRowCount / Math.max(1, totalRows);
@@ -68,7 +79,6 @@ export function validateExtractedTable(params: {
       }
       const colFillRatio = colFilled / dataRows.length;
       if (colFillRatio >= 0.75 && colFillRatio < 1) {
-        // Count isolated gaps (skipping last row which can be a subtotal row)
         for (let r = 0; r < dataRows.length - 1; r++) {
           const val = (dataRows[r][c] ?? "").trim();
           const rowHasOtherData = dataRows[r].some((v) => v.trim().length > 0);
@@ -121,7 +131,6 @@ export function validateExtractedTable(params: {
         mixedHeaderCount++;
       }
     }
-    // Check if header row looks suspiciously numeric
     const numericHeaders = headerRow.filter((h) => {
       const t = parseCellValue(h).type;
       return t === "number" || t === "currency" || t === "date";
@@ -185,37 +194,38 @@ export function validateExtractedTable(params: {
         code: "low_ocr_confidence",
         severity: ocrConfidence < 65 ? "error" : "warning",
         count: lowWords,
-        message: `Confianza media de OCR: ${ocrConfidence}% (${lowWords} palabra${lowWords === 1 ? "" : "s"} con baja nitidez). Conviene revisar cifras y fechas antes de descargar.`,
+        message: `Confianza media de OCR: ${ocrConfidence}% (${lowWords} palabra${lowWords === 1 ? "" : "s"} con baja nitidez). Conviene revisar cifras, códigos y fechas antes de descargar.`,
       });
     }
   }
 
-  // Compute transparent, evidence-based confidence score (0..100)
-  // Base score starts from real structural quality + extraction method reliability
   let score =
-    method === "vector-grid" ? 96 : method === "geometric" ? 91 : method === "hybrid" ? 86 : 82;
+    method === "vector-grid"
+      ? 96
+      : method === "geometric"
+        ? 91
+        : method === "ocr-grid"
+          ? 88
+          : method === "hybrid"
+            ? 86
+            : 82;
 
-  // Penalize ragged rows proportionally
   score -= Math.min(22, Math.round((1 - columnConsistency) * 35));
 
-  // Penalize very sparse grids (when fillRate < 55%)
   if (fillRate < 0.55) {
     score -= Math.min(18, Math.round((0.55 - fillRate) * 40));
   }
 
-  // Penalize real detected structural defects
   score -= Math.min(15, numericSplitCount * 4);
   score -= Math.min(10, mixedHeaderCount * 5);
   score -= Math.min(8, Math.floor(suspiciousEmptyCount * 1.5));
   if (isIncomplete) score -= 22;
 
-  // Incorporate real OCR confidence when OCR was used
   if (ocrConfidence !== null) {
     const ocrPenalty = Math.max(0, Math.round((95 - ocrConfidence) * 0.55));
     score -= Math.min(35, ocrPenalty);
   }
 
-  // Small reward for strong typed columns detected cleanly
   const typedCols = columnTypes.filter((t) => t !== "text" && t !== "empty").length;
   if (typedCols > 0 && colCount >= 2 && numericSplitCount === 0) {
     score = Math.min(99, score + Math.min(3, typedCols));
@@ -237,6 +247,7 @@ export function validateExtractedTable(params: {
       numericSplitCount,
       duplicateRowCount,
       mixedHeaderCount,
+      hybridDuplicatesFiltered,
       totalCells,
       emptyCells,
     },

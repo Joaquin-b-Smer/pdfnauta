@@ -52,13 +52,19 @@ function joinTokensInOrder(tokens: PdfToken[]): string {
     } else {
       const sameLine = Math.abs((prev.y0 + prev.y1) / 2 - (tok.y0 + tok.y1) / 2) <= Math.max(4, medFont * 0.6);
       if (!sameLine) {
-        out = out.endsWith("-") && !out.endsWith(" -")
-          ? `${out.slice(0, -1)}${clean}`
-          : `${out} ${clean}`;
+        out =
+          out.endsWith("-") && !out.endsWith(" -")
+            ? `${out}${clean}`
+            : `${out} ${clean}`;
       } else {
         const gap = tok.x0 - prev.x1;
         const avgChar = Math.max(3, tok.fontSize * 0.45);
-        out += gap >= avgChar * 0.25 ? ` ${clean}` : clean;
+        // Keep hyphenated part codes/section numbers intact (e.g. "10-" + "1" -> "10-1")
+        if (out.endsWith("-") && /^\d+[A-Za-z]?$/.test(clean)) {
+          out = `${out}${clean}`;
+        } else {
+          out += gap >= avgChar * 0.25 ? ` ${clean}` : clean;
+        }
       }
     }
     prev = tok;
@@ -74,7 +80,9 @@ function joinTokensInOrder(tokens: PdfToken[]): string {
 function extractTableFromVectorGrid(
   region: VectorGridRegion,
   tokens: PdfToken[],
-  pageNumber: number
+  pageNumber: number,
+  methodOverride?: ExtractionMethod,
+  hybridDuplicatesFiltered = 0
 ): { table: ExtractedTable; usedTokens: Set<PdfToken> } | null {
   const numCols = region.colBounds.length - 1;
   const numRows = region.rowBounds.length - 1;
@@ -122,8 +130,11 @@ function extractTableFromVectorGrid(
 
   if (usedTokens.size < 3) return null;
 
-  // Detect interior missing vertical borders (colSpan merges)
+  // Detect interior missing vertical borders (colSpan merges).
+  // For headerGuided tables (where vertical rules only frame the header band),
+  // keep every data row locked to the header's column boundaries.
   const hasVerticalDivider = (colBoundaryIdx: number, rowIdx: number): boolean => {
+    if (region.headerGuided && rowIdx > 0) return true;
     const x = region.colBounds[colBoundaryIdx];
     const ry0 = region.rowBounds[rowIdx];
     const ry1 = region.rowBounds[rowIdx + 1];
@@ -192,14 +203,16 @@ function extractTableFromVectorGrid(
   const ocrConfidences = Array.from(usedTokens)
     .map((t) => t.confidence)
     .filter((c): c is number => typeof c === "number");
+  const resolvedMethod: ExtractionMethod = methodOverride ?? "vector-grid";
 
   const quality = validateExtractedTable({
     rows: cleaned.rows,
     hasDetectedHeader,
     columnTypes,
-    method: "vector-grid",
+    method: resolvedMethod,
     raggedRowCount: 0,
     ocrWordConfidences: ocrConfidences,
+    hybridDuplicatesFiltered,
   });
 
   return {
@@ -208,7 +221,7 @@ function extractTableFromVectorGrid(
       id: `p${pageNumber}-vg-${Math.round(region.y0)}`,
       name: `Tabla (Pág. ${pageNumber})`,
       pages: [pageNumber],
-      method: "vector-grid",
+      method: resolvedMethod,
       hasDetectedHeader,
       rows: cleaned.rows,
       merges: cleaned.merges,
@@ -218,6 +231,7 @@ function extractTableFromVectorGrid(
         raggedRowCount: 0,
         ocrWordConfidences: ocrConfidences,
         columnBounds: region.colBounds,
+        hybridDuplicatesFiltered,
       },
     },
   };
@@ -659,8 +673,14 @@ function extractBorderlessTablesFromTokens(
   hSegments: HorizontalSegment[],
   pageWidth: number,
   pageNumber: number,
-  method: ExtractionMethod
+  method: ExtractionMethod,
+  options?: {
+    requireMultiColumn?: boolean;
+    hybridDuplicatesFiltered?: number;
+  }
 ): ExtractedTable[] {
+  const requireMultiColumn = Boolean(options?.requireMultiColumn);
+  const hybridDuplicatesFiltered = options?.hybridDuplicatesFiltered ?? 0;
   const visualRows = clusterTokensIntoRows(tokens);
   if (visualRows.length === 0) return [];
 
@@ -703,7 +723,6 @@ function extractBorderlessTablesFromTokens(
     ) {
       currentBlock.push(i);
     } else if (currentBlock.length > 0) {
-      // Allow a final total/summary single-cell or close row only if tightly coupled
       candidateBlocks.push(currentBlock);
       currentBlock = [];
     }
@@ -718,12 +737,12 @@ function extractBorderlessTablesFromTokens(
     return multiColRows >= 2;
   });
 
-  // Fallback: if NO multi-column block was detected on this page at all,
-  // build a single fallback table from all non-empty rows if there are at least 2 lines
+  // Only allow single-column prose fallback when explicitly permitted (never on pages
+  // that already extracted a clean vector table, to avoid exporting metadata/titles as fake tables!)
   const blocksToBuild =
     validBlocks.length > 0
       ? validBlocks
-      : visualRows.length >= 2
+      : !requireMultiColumn && visualRows.length >= 2
         ? [visualRows.map((_, idx) => idx)]
         : [];
 
@@ -871,6 +890,7 @@ function extractBorderlessTablesFromTokens(
       method,
       raggedRowCount,
       ocrWordConfidences: ocrConfidences,
+      hybridDuplicatesFiltered,
     });
 
     extracted.push({
@@ -887,6 +907,7 @@ function extractBorderlessTablesFromTokens(
         raggedRowCount,
         ocrWordConfidences: ocrConfidences,
         columnBounds: colBounds,
+        hybridDuplicatesFiltered,
       },
     });
   });
@@ -896,7 +917,8 @@ function extractBorderlessTablesFromTokens(
 
 /**
  * Reconstructs all independent tables on a single page, prioritizing exact
- * PDF vector grids where present and geometric projection for borderless tables.
+ * PDF vector grids (and scanned raster grids) where present, then geometric
+ * projection for borderless tables.
  */
 export function reconstructTablesOnPage(params: {
   tokens: PdfToken[];
@@ -904,17 +926,35 @@ export function reconstructTablesOnPage(params: {
   pageWidth: number;
   pageNumber: number;
   isOcrPage: boolean;
+  extraGridRegions?: Array<{ region: VectorGridRegion; method: ExtractionMethod }>;
+  requireMultiColumn?: boolean;
+  hybridDuplicatesFiltered?: number;
 }): ExtractedTable[] {
-  const { tokens, vectorGeometry, pageWidth, pageNumber, isOcrPage } = params;
+  const {
+    tokens,
+    vectorGeometry,
+    pageWidth,
+    pageNumber,
+    isOcrPage,
+    extraGridRegions = [],
+    requireMultiColumn = false,
+    hybridDuplicatesFiltered = 0,
+  } = params;
   if (tokens.length === 0) return [];
 
   const pageTables: Array<{ sortY: number; table: ExtractedTable }> = [];
   const consumed = new Set<PdfToken>();
 
   // 1. Extract tables inside explicit PDF vector grids first
-  if (!isOcrPage && vectorGeometry.gridRegions.length > 0) {
+  if (vectorGeometry.gridRegions.length > 0) {
     for (const region of vectorGeometry.gridRegions) {
-      const res = extractTableFromVectorGrid(region, tokens, pageNumber);
+      const res = extractTableFromVectorGrid(
+        region,
+        tokens,
+        pageNumber,
+        isOcrPage ? "hybrid" : "vector-grid",
+        hybridDuplicatesFiltered
+      );
       if (res) {
         res.usedTokens.forEach((t) => consumed.add(t));
         pageTables.push({ sortY: region.y0, table: res.table });
@@ -922,17 +962,45 @@ export function reconstructTablesOnPage(params: {
     }
   }
 
-  // 2. Extract borderless tables from remaining tokens
+  // 2. Extract tables from scanned raster grid regions (detected inside OCR images)
+  for (const extra of extraGridRegions) {
+    const remainingForExtra = tokens.filter((t) => !consumed.has(t));
+    const res = extractTableFromVectorGrid(
+      extra.region,
+      remainingForExtra,
+      pageNumber,
+      extra.method,
+      hybridDuplicatesFiltered
+    );
+    if (res) {
+      res.usedTokens.forEach((t) => consumed.add(t));
+      pageTables.push({ sortY: extra.region.y0, table: res.table });
+    }
+  }
+
+  // 3. Extract borderless tables from remaining tokens
   const remaining = tokens.filter((t) => !consumed.has(t));
   if (remaining.length > 0) {
+    // If we already found a strong vector grid table on this page, require >= 3 rows
+    // with real multi-column alignment for any extra borderless tables so small metadata
+    // headers like "MODEL NAME / JOB No." don't become noisy extra sheets!
+    const alreadyHasGrid = pageTables.length > 0;
     const borderless = extractBorderlessTablesFromTokens(
       remaining,
       vectorGeometry.hSegments,
       pageWidth,
       pageNumber,
-      isOcrPage ? "ocr" : "geometric"
+      isOcrPage ? "ocr" : "geometric",
+      {
+        requireMultiColumn: requireMultiColumn || alreadyHasGrid,
+        hybridDuplicatesFiltered,
+      }
     );
     borderless.forEach((tbl, idx) => {
+      // Skip tiny 2-row key-value metadata headers when a real vector table exists on the same page
+      if (alreadyHasGrid && tbl.rows.length <= 2 && tbl.rows[0].length <= 3) {
+        return;
+      }
       pageTables.push({ sortY: 10000 + idx, table: tbl });
     });
   }
@@ -1019,6 +1087,9 @@ export function stitchMultiPageTables(
           ...prev.rawDiagnostics.ocrWordConfidences,
           ...candidate.rawDiagnostics.ocrWordConfidences,
         ];
+        const mergedDups =
+          prev.rawDiagnostics.hybridDuplicatesFiltered +
+          candidate.rawDiagnostics.hybridDuplicatesFiltered;
         const columnTypes = inferColumnTypes(mergedRows, prev.hasDetectedHeader);
 
         prev.rows = mergedRows;
@@ -1028,6 +1099,7 @@ export function stitchMultiPageTables(
         prev.columnTypes = columnTypes;
         prev.rawDiagnostics.raggedRowCount = mergedRagged;
         prev.rawDiagnostics.ocrWordConfidences = mergedOcrConfs;
+        prev.rawDiagnostics.hybridDuplicatesFiltered = mergedDups;
         prev.quality = validateExtractedTable({
           rows: mergedRows,
           hasDetectedHeader: prev.hasDetectedHeader,
@@ -1035,6 +1107,7 @@ export function stitchMultiPageTables(
           method: mergedMethod,
           raggedRowCount: mergedRagged,
           ocrWordConfidences: mergedOcrConfs,
+          hybridDuplicatesFiltered: mergedDups,
         });
       } else {
         flat.push(candidate);
