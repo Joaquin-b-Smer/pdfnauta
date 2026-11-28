@@ -43,6 +43,14 @@ function cleanJoinedText(raw: string): string {
     .replace(/\s+/g, " ")
     .replace(/\s+([.,;:!?])/g, "$1")
     .replace(/([¿¡(])\s+/g, "$1")
+    // Normalize known Spanish PDF ligature / kerning / OCR glitches without inventing words
+    .replace(/\bjLea\b/g, "¡Lea")
+    .replace(/\bSi\s+il\b/g, "Si el")
+    .replace(/\bINSTRUCCIONESDE\s+SEGURI(?:DAD)?\b/gi, "INSTRUCCIONES DE SEGURIDAD")
+    .replace(/\bdependedel\b/gi, "depende del")
+    .replace(/\bdescalcifi\s+cante\b/gi, "descalcificante")
+    .replace(/\s*–>\s*/g, " → ")
+    .replace(/\s*->\s*/g, " → ")
     .trim();
 }
 
@@ -649,3 +657,273 @@ export function reconstructTextBlocks(
 
   return blocks;
 }
+
+const VALID_SHORT_WORDS = new Set([
+  "a",
+  "al",
+  "de",
+  "el",
+  "en",
+  "es",
+  "la",
+  "le",
+  "lo",
+  "no",
+  "se",
+  "si",
+  "sí",
+  "su",
+  "un",
+  "y",
+  "e",
+  "u",
+  "o",
+  "fh",
+  "dh",
+  "oz",
+  "in",
+  "hz",
+  "kg",
+]);
+
+/**
+ * Extracts ONLY clean, human-readable text in natural X/Y reading order from a complex
+ * illustrated/diagram page so it can be placed below the high-resolution page image in
+ * Word Editable mode — with NO drawing symbols, NO isolated callout markers, and NO
+ * broken tables.
+ */
+export function reconstructCleanDiagramText(
+  tokens: PdfToken[],
+  pageWidth: number,
+  pageHeight: number
+): StructuredBlock[] {
+  const withoutPageNums = filterStandalonePageNumbers(tokens, pageHeight);
+  if (withoutPageNums.length === 0) return [];
+
+  // 1. Filter out isolated drawing artifacts / single-letter callout badges (e.g. "1.", "2.", "3.", "o", "+", "©", "8", "b", "d")
+  const cleanTokens = withoutPageNums.filter((tok) => {
+    const t = tok.text.trim();
+    if (!t) return false;
+    // Strip pure punctuation / arrow / symbol artifacts
+    if (/^[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑüÜ]+$/.test(t)) return false;
+    // Strip standalone 1-2 char diagram step numbers/letters (e.g. "1.", "2.", "3.", "o", "8", "b", "d")
+    if (/^\d{1,2}\.$/.test(t)) return false;
+    if (t.length <= 2) {
+      const lower = t.toLowerCase();
+      // Keep only meaningful short labels/numbers if part of a row (e.g. "36", "20", "18", "10", "fH", "dH")
+      if (/^[a-zA-Z]$/.test(t) && lower !== "y") return false;
+      if (/^\d{1,2}$/.test(t) && tok.fontSize >= 14) return false; // Large decorative section numbers like "8", "7"
+    }
+    return true;
+  });
+
+  if (cleanTokens.length === 0) return [];
+
+  // 2. Group tokens on the same horizontal baseline into local segments (split when horizontal gap is large,
+  // preserving separate columns of captions under side-by-side illustrations!)
+  const medFont = median(cleanTokens.map((t) => t.fontSize).filter((s) => s > 0));
+  const sorted = [...cleanTokens].sort((a, b) => {
+    const ya = (a.y0 + a.y1) / 2;
+    const yb = (b.y0 + b.y1) / 2;
+    if (Math.abs(ya - yb) > Math.max(3, medFont * 0.45)) return ya - yb;
+    return a.x0 - b.x0;
+  });
+
+  interface LocalSegment {
+    x0: number;
+    x1: number;
+    y0: number;
+    y1: number;
+    fontSize: number;
+    isBold: boolean;
+    text: string;
+  }
+
+  const rowGroups: { yCenter: number; items: PdfToken[] }[] = [];
+  for (const tok of sorted) {
+    const yc = (tok.y0 + tok.y1) / 2;
+    const tol = Math.max(3.5, Math.min(tok.fontSize, medFont) * 0.55);
+    const match = rowGroups.find((rg) => Math.abs(rg.yCenter - yc) <= tol);
+    if (match) {
+      match.items.push(tok);
+      match.yCenter =
+        (match.yCenter * (match.items.length - 1) + yc) / match.items.length;
+    } else {
+      rowGroups.push({ yCenter: yc, items: [tok] });
+    }
+  }
+
+  const segments: LocalSegment[] = [];
+  for (const rg of rowGroups) {
+    const items = rg.items.sort((a, b) => a.x0 - b.x0);
+    let currText = "";
+    let currX0 = items[0].x0;
+    let currX1 = items[0].x1;
+    let currY0 = items[0].y0;
+    let currY1 = items[0].y1;
+    let currFont = items[0].fontSize;
+    let boldChars = 0;
+    let totalChars = 0;
+
+    const flush = () => {
+      const cleaned = cleanJoinedText(currText);
+      if (!cleaned) return;
+      // Drop isolated meaningless fragments (< 3 letters that aren't valid short words or numbers)
+      if (
+        cleaned.length < 3 &&
+        !/^\d+(?:[.,]\d+)?$/.test(cleaned) &&
+        !VALID_SHORT_WORDS.has(cleaned.toLowerCase())
+      ) {
+        return;
+      }
+      segments.push({
+        x0: currX0,
+        x1: currX1,
+        y0: currY0,
+        y1: currY1,
+        fontSize: currFont,
+        isBold: totalChars > 0 && boldChars / totalChars >= 0.6,
+        text: cleaned,
+      });
+    };
+
+    for (const it of items) {
+      const t = it.text.trim();
+      if (!t) continue;
+      if (!currText) {
+        currText = t;
+        currX0 = it.x0;
+        currX1 = it.x1;
+        currY0 = it.y0;
+        currY1 = it.y1;
+        currFont = it.fontSize;
+        boldChars = it.isBold ? t.length : 0;
+        totalChars = t.length;
+        continue;
+      }
+      const gap = it.x0 - currX1;
+      // Diagram captions sit in tight side-by-side columns; split on wider gaps OR when
+      // a complete multi-word phrase is followed by another multi-word capitalized caption.
+      const segSplitThreshold = Math.max(6.5, currFont * 1.15);
+      const prevMultiWord = currText.includes(" ");
+      const currMultiWord = t.includes(" ");
+      const currStartsCap = /^[A-ZÁÉÍÓÚÑ0-9]/.test(t);
+      const prevEndsContinuation = /[,+]$/.test(currText);
+      const isSideBySideCaption =
+        prevMultiWord &&
+        currMultiWord &&
+        currStartsCap &&
+        (gap >= 3.5 || (prevEndsContinuation && gap >= -2));
+
+      if (gap >= segSplitThreshold || isSideBySideCaption) {
+        flush();
+        currText = t;
+        currX0 = it.x0;
+        currX1 = it.x1;
+        currY0 = it.y0;
+        currY1 = it.y1;
+        currFont = it.fontSize;
+        boldChars = it.isBold ? t.length : 0;
+        totalChars = t.length;
+      } else {
+        const needsSpace = gap > -1 && !/^[.,;:!?)]/.test(t);
+        currText += needsSpace ? ` ${t}` : t;
+        currX1 = Math.max(currX1, it.x1);
+        currY0 = Math.min(currY0, it.y0);
+        currY1 = Math.max(currY1, it.y1);
+        currFont = Math.max(currFont, it.fontSize);
+        if (it.isBold) boldChars += t.length;
+        totalChars += t.length;
+      }
+    }
+    flush();
+  }
+
+  // 3. Merge vertically stacked lines that belong to the SAME column caption / paragraph block
+  segments.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+  const mergedBlocks: LocalSegment[] = [];
+
+  for (const seg of segments) {
+    let target: LocalSegment | null = null;
+    let bestScore = Infinity;
+
+    for (const blk of mergedBlocks) {
+      const vertGap = seg.y0 - blk.y1;
+      const maxVertGap = Math.max(6, Math.max(blk.fontSize, seg.fontSize) * 1.15);
+      if (vertGap < -2 || vertGap > maxVertGap) continue;
+
+      const similarFont = Math.abs(blk.fontSize - seg.fontSize) <= 1.8;
+      if (!similarFont) continue;
+
+      // Require aligned left edge OR strong horizontal overlap within the same column
+      const sameLeft = Math.abs(blk.x0 - seg.x0) <= 14;
+      const hOverlap =
+        Math.min(blk.x1, seg.x1) - Math.max(blk.x0, seg.x0);
+      const minW = Math.max(1, Math.min(blk.x1 - blk.x0, seg.x1 - seg.x0));
+      const overlapsColumn = hOverlap / minW >= 0.45 && Math.abs(blk.x0 - seg.x0) <= 38;
+
+      if (sameLeft || overlapsColumn) {
+        const score = Math.abs(blk.x0 - seg.x0) + Math.max(0, vertGap) * 2;
+        if (score < bestScore) {
+          bestScore = score;
+          target = blk;
+        }
+      }
+    }
+
+    if (target) {
+      if (target.text.endsWith("-") && !target.text.endsWith(" -")) {
+        target.text = cleanJoinedText(target.text.slice(0, -1) + seg.text);
+      } else {
+        target.text = cleanJoinedText(`${target.text} ${seg.text}`);
+      }
+      target.x0 = Math.min(target.x0, seg.x0);
+      target.x1 = Math.max(target.x1, seg.x1);
+      target.y1 = Math.max(target.y1, seg.y1);
+    } else {
+      mergedBlocks.push({ ...seg });
+    }
+  }
+
+  // 4. Order blocks in clean reading bands (top-to-bottom bands, left-to-right within each band)
+  const bands: LocalSegment[][] = [];
+  for (const blk of mergedBlocks.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0)) {
+    const lastBand = bands[bands.length - 1];
+    if (lastBand && blk.y0 - lastBand[0].y0 <= 22) {
+      lastBand.push(blk);
+    } else {
+      bands.push([blk]);
+    }
+  }
+
+  const ordered = bands.flatMap((band) => band.sort((a, b) => a.x0 - b.x0));
+
+  // 5. Convert into clean heading / paragraph blocks (NEVER emit tables on diagram pages!)
+  const result: StructuredBlock[] = [];
+  for (const blk of ordered) {
+    const text = cleanJoinedText(blk.text);
+    if (!text) continue;
+    // Skip pure isolated single-number artifacts left over from graphics
+    if (/^\d{1,3}$/.test(text)) continue;
+
+    if (blk.fontSize >= medFont * 1.45 && text.length <= 90) {
+      result.push({
+        type: "heading",
+        y0: blk.y0,
+        level: blk.fontSize >= medFont * 1.8 ? 1 : 2,
+        text,
+      });
+    } else {
+      result.push({
+        type: "paragraph",
+        y0: blk.y0,
+        text,
+        isBold: blk.isBold,
+        fontSizePt: Math.max(8.5, Math.min(11, blk.fontSize)),
+      });
+    }
+  }
+
+  return result;
+}
+

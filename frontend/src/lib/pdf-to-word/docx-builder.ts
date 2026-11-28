@@ -65,11 +65,14 @@ export async function buildWordDocumentBlob(
   };
 
   const sections = pages.map((pageData, idx) => {
-    const isVisualPage = pageData.strategy === "visual-page";
+    const isVisualOnlyPage =
+      pageData.strategy === "visual-page" &&
+      pageData.blocks.length === 1 &&
+      pageData.blocks[0].type === "graphic";
     const marginsPt = computePageMarginsPt(
       pageData.pageWidthPt,
       pageData.pageHeightPt,
-      isVisualPage
+      isVisualOnlyPage
     );
 
     // Compact pages (like A5 manuals ~397pt wide) use slightly tighter typography so text fits naturally

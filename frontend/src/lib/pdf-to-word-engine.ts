@@ -26,6 +26,7 @@ import {
 import {
   extractNativeTokensFromPage,
   normalizeTableMatrix,
+  reconstructCleanDiagramText,
   reconstructTextBlocks,
 } from "@/lib/pdf-to-word/text-layout";
 import type {
@@ -104,6 +105,42 @@ interface TesseractDataLike {
   }> | null;
 }
 
+const OCR_VALID_SHORT_WORDS = new Set([
+  "a",
+  "al",
+  "de",
+  "el",
+  "en",
+  "es",
+  "la",
+  "le",
+  "lo",
+  "no",
+  "se",
+  "si",
+  "sí",
+  "su",
+  "un",
+  "y",
+  "e",
+  "u",
+  "o",
+  "en",
+  "to",
+  "of",
+  "in",
+  "on",
+  "at",
+  "or",
+  "by",
+  "is",
+  "it",
+  "oz",
+  "kg",
+  "fh",
+  "dh",
+]);
+
 function extractTokensFromOcrData(
   data: TesseractDataLike,
   scale: number
@@ -128,13 +165,32 @@ function extractTokensFromOcrData(
   for (const w of collected) {
     const text = (w.text || "").trim();
     if (!text) continue;
+
+    const conf = typeof w.confidence === "number" ? w.confidence : 75;
+    // Strict OCR confidence filter: drop low-confidence hallucinations from drawings/icons
+    if (conf < 45) continue;
+
+    // Discard pure symbols / icon noise ("©", ">", ">>", "|", "_")
+    if (/^[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑüÜ]+$/.test(text)) continue;
+
+    // Discard stray short fragments (< 3 letters) unless they are valid short words, numbers, or list markers
+    const alphaOnly = text.replace(/[^a-zA-ZáéíóúÁÉÍÓÚñÑüÜ]/g, "");
+    const isNumber = /^\d+(?:[.,:/-]\d+)*%?$/.test(text);
+    const isListMarker = /^(?:\d+[.)]|[a-zA-Z][.)])$/.test(text);
     if (
-      typeof w.confidence === "number" &&
-      w.confidence < 25 &&
-      /^[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ]+$/.test(text)
+      !isNumber &&
+      !isListMarker &&
+      alphaOnly.length < 3 &&
+      !OCR_VALID_SHORT_WORDS.has(alphaOnly.toLowerCase())
     ) {
       continue;
     }
+
+    // Discard mixed alphanumeric gibberish from drawing artifacts (e.g. "4g", "T6sin" at low-mid conf)
+    if (conf < 72 && /[a-zA-Z]/.test(text) && /\d/.test(text) && text.length <= 6) {
+      continue;
+    }
+
     const bbox = w.bbox;
     if (!bbox) continue;
     const pxH = Math.max(8, bbox.y1 - bbox.y0);
@@ -150,7 +206,7 @@ function extractTokensFromOcrData(
       fontSize: Math.max(7, pxH / scale),
       isBold: false,
       source: "ocr",
-      confidence: typeof w.confidence === "number" ? w.confidence : 75,
+      confidence: conf,
     });
   }
 
@@ -177,7 +233,6 @@ export async function convertPdfToWordClientSide(
 ): Promise<PdfToWordResult> {
   const onProgress = options?.onProgress;
   const mode: ConversionMode = options?.mode ?? "editable";
-  const forceOcr = Boolean(options?.forceOcr);
   const preserveImages = options?.preserveImages ?? true;
 
   let wakeLock: { release: () => Promise<void> } | null = null;
@@ -229,7 +284,9 @@ export async function convertPdfToWordClientSide(
       const native = await extractNativeTokensFromPage(page);
       const orientation =
         native.pageWidth > native.pageHeight * 1.05 ? "landscape" : "portrait";
-      const needsOcr = forceOcr || native.meaningfulChars < MIN_TEXT_CHARS_FOR_NATIVE;
+      // CRITICAL RULE: Never run OCR on a page that already has > 20 embedded real characters,
+      // even when "Forzar OCR" is checked — OCR on digital diagrams reads drawings as garbage text.
+      const needsOcr = native.meaningfulChars <= MIN_TEXT_CHARS_FOR_NATIVE;
 
       let pageBlocks: StructuredBlock[] = [];
       let decision: PageConversionDecision;
@@ -340,9 +397,15 @@ export async function convertPdfToWordClientSide(
             usingOcr: false,
           });
 
-          const visMargins = computePageMarginsPt(native.pageWidth, native.pageHeight, true);
-          const printableW = native.pageWidth - visMargins.left - visMargins.right;
-          const printableH = native.pageHeight - visMargins.top - visMargins.bottom;
+          const includeCleanTextBelow =
+            mode === "editable" && native.meaningfulChars > MIN_TEXT_CHARS_FOR_NATIVE;
+          const pageMargins = computePageMarginsPt(
+            native.pageWidth,
+            native.pageHeight,
+            !includeCleanTextBelow
+          );
+          const printableW = native.pageWidth - pageMargins.left - pageMargins.right;
+          const printableH = native.pageHeight - pageMargins.top - pageMargins.bottom;
 
           const fullGraphic = await renderFullPageForWord(
             page,
@@ -353,6 +416,20 @@ export async function convertPdfToWordClientSide(
           if (fullGraphic) {
             pageBlocks.push({ type: "graphic", y0: 0, graphic: fullGraphic });
             diagramsEmbedded++;
+          }
+
+          // In Word Editable mode, complex diagram pages get:
+          // 1) High-resolution full-page image preserving exact visual layout, PLUS
+          // 2) Clean readable embedded text below in X/Y reading order (no drawing symbols, no broken tables).
+          if (includeCleanTextBelow) {
+            const cleanTextBlocks = reconstructCleanDiagramText(
+              native.tokens,
+              native.pageWidth,
+              native.pageHeight
+            );
+            for (const tb of cleanTextBlocks) {
+              pageBlocks.push({ ...tb, y0: native.pageHeight + tb.y0 });
+            }
           }
           visualPages.push(pageNum);
         } else {
