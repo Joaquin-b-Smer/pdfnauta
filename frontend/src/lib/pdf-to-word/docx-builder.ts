@@ -79,6 +79,16 @@ export function mergeContinuousTablesAcrossSections(
       const baseRowOffset = prevLast.rows.length;
 
       prevLast.rows = [...prevLast.rows, ...rowsToAppend];
+      if (prevLast.cellRuns && currFirst.cellRuns) {
+        const runsToAppend = isRepeatedHdr ? currFirst.cellRuns.slice(1) : currFirst.cellRuns;
+        prevLast.cellRuns = [...prevLast.cellRuns, ...runsToAppend];
+      }
+      if (prevLast.cellShading && currFirst.cellShading) {
+        const shdToAppend = isRepeatedHdr
+          ? currFirst.cellShading.slice(1)
+          : currFirst.cellShading;
+        prevLast.cellShading = [...prevLast.cellShading, ...shdToAppend];
+      }
       if (currFirst.merges && currFirst.merges.length > 0) {
         const shift = isRepeatedHdr ? baseRowOffset - 1 : baseRowOffset;
         const shiftedMerges = currFirst.merges
@@ -102,7 +112,14 @@ export function mergeContinuousTablesAcrossSections(
     merged.push({
       ...page,
       blocks: page.blocks.map((b) =>
-        b.type === "table" ? { ...b, rows: [...b.rows] } : b
+        b.type === "table"
+          ? {
+              ...b,
+              rows: [...b.rows],
+              cellRuns: b.cellRuns ? [...b.cellRuns] : undefined,
+              cellShading: b.cellShading ? [...b.cellShading] : undefined,
+            }
+          : b
       ),
     });
   }
@@ -150,6 +167,7 @@ export async function buildWordDocumentBlob(
     Document,
     HeadingLevel,
     ImageRun,
+    LevelFormat,
     Packer,
     PageOrientation,
     Paragraph,
@@ -168,6 +186,48 @@ export async function buildWordDocumentBlob(
     return AlignmentType.LEFT;
   };
 
+  const makeTextRuns = (
+    fallbackText: string,
+    runs: Array<{ text: string; bold: boolean; italic: boolean }> | undefined,
+    opts: { size: number; color: string; defaultBold?: boolean; defaultItalic?: boolean }
+  ) => {
+    if (runs && runs.length > 0) {
+      return runs
+        .filter((r) => sanitizeXmlText(r.text).length > 0)
+        .map(
+          (r) =>
+            new TextRun({
+              text: sanitizeXmlText(r.text),
+              bold: r.bold,
+              italics: r.italic || undefined,
+              font: "Calibri",
+              size: opts.size,
+              color: opts.color,
+            })
+        );
+    }
+    return [
+      new TextRun({
+        text: sanitizeXmlText(fallbackText),
+        bold: Boolean(opts.defaultBold),
+        italics: opts.defaultItalic || undefined,
+        font: "Calibri",
+        size: opts.size,
+        color: opts.color,
+      }),
+    ];
+  };
+
+  /** Picks crisp contrasting text color when a cell has a dark background fill (e.g. navy header). */
+  const textColorForFill = (fillHex?: string): string => {
+    if (!fillHex || fillHex.length !== 6) return "111827";
+    const r = parseInt(fillHex.slice(0, 2), 16);
+    const g = parseInt(fillHex.slice(2, 4), 16);
+    const b = parseInt(fillHex.slice(4, 6), 16);
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    return lum < 125 ? "FFFFFF" : "111827";
+  };
+
   const normalizedPages = mergeContinuousTablesAcrossSections(pages);
 
   const sections = normalizedPages.map((pageData, idx) => {
@@ -181,12 +241,12 @@ export async function buildWordDocumentBlob(
       isVisualOnlyPage
     );
 
-    // Compact pages (like A5 manuals ~397pt wide) use slightly tighter typography so text fits naturally
     const compactPage = pageData.pageWidthPt < 460;
-    const baseBodyHalfPt = compactPage ? 19 : 21; // 9.5pt vs 10.5pt
-    const h1HalfPt = compactPage ? 26 : 30; // 13pt vs 15pt
-    const h2HalfPt = compactPage ? 22 : 24; // 11pt vs 12pt
-    const tableHalfPt = compactPage ? 17 : 19; // 8.5pt vs 9.5pt
+    const baseBodyHalfPt = compactPage ? 19 : 21;
+    const h1HalfPt = compactPage ? 26 : 30;
+    const h2HalfPt = compactPage ? 22 : 26;
+    const h3HalfPt = compactPage ? 20 : 22;
+    const tableHalfPt = compactPage ? 17 : 19;
 
     // Physical printable width in DXA twips (respecting landscape horizontal width!)
     const physicalWidthTwips = Math.max(2880, Math.round(pageData.pageWidthPt * 20));
@@ -232,44 +292,43 @@ export async function buildWordDocumentBlob(
             })
           );
         } else if (block.type === "heading") {
+          const headingStyle =
+            block.level === 1
+              ? HeadingLevel.HEADING_1
+              : block.level === 2
+                ? HeadingLevel.HEADING_2
+                : HeadingLevel.HEADING_3;
+          const headingSize =
+            block.level === 1 ? h1HalfPt : block.level === 2 ? h2HalfPt : h3HalfPt;
           children.push(
             new Paragraph({
-              heading:
-                block.level === 1 ? HeadingLevel.HEADING_1 : HeadingLevel.HEADING_2,
+              heading: headingStyle,
               alignment: mapAlignment(block.alignment),
-              spacing: { before: compactPage ? 120 : 180, after: compactPage ? 70 : 100 },
-              children: [
-                new TextRun({
-                  text: sanitizeXmlText(block.text),
-                  bold: true,
-                  font: "Calibri",
-                  size: block.level === 1 ? h1HalfPt : h2HalfPt,
-                  color: "111827",
-                }),
-              ],
+              spacing: { before: compactPage ? 120 : 180, after: compactPage ? 70 : 90 },
+              children: makeTextRuns(block.text, undefined, {
+                size: headingSize,
+                color: "111827",
+                defaultBold: true,
+              }),
             })
           );
         } else if (block.type === "list") {
-          const levelOffset = (block.indentLevel ?? 0) * 240;
+          const numRef =
+            block.listKind === "decimal"
+              ? "pdfnauta-decimal"
+              : block.listKind === "lowerLetter"
+                ? "pdfnauta-lower-letter"
+                : "pdfnauta-bullet";
+          const level = Math.min(1, Math.max(0, block.indentLevel ?? 0));
           children.push(
             new Paragraph({
+              numbering: { reference: numRef, level },
               spacing: { before: 30, after: compactPage ? 50 : 65 },
-              indent: { left: 280 + levelOffset, hanging: 160 },
-              children: [
-                new TextRun({
-                  text: `${sanitizeXmlText(block.marker)} `,
-                  bold: true,
-                  font: "Calibri",
-                  size: baseBodyHalfPt,
-                  color: "111827",
-                }),
-                new TextRun({
-                  text: sanitizeXmlText(block.text),
-                  font: "Calibri",
-                  size: baseBodyHalfPt,
-                  color: "1F2937",
-                }),
-              ],
+              children: makeTextRuns(block.text, block.runs, {
+                size: baseBodyHalfPt,
+                color: "1F2937",
+                defaultBold: false,
+              }),
             })
           );
         } else if (block.type === "paragraph") {
@@ -281,15 +340,12 @@ export async function buildWordDocumentBlob(
             new Paragraph({
               alignment: mapAlignment(block.alignment),
               spacing: { before: 40, after: compactPage ? 75 : 100 },
-              children: [
-                new TextRun({
-                  text: sanitizeXmlText(block.text),
-                  bold: Boolean(block.isBold),
-                  font: "Calibri",
-                  size: targetHalfPt,
-                  color: "1F2937",
-                }),
-              ],
+              children: makeTextRuns(block.text, block.runs, {
+                size: targetHalfPt,
+                color: "1F2937",
+                defaultBold: Boolean(block.isBold),
+                defaultItalic: Boolean(block.isItalic),
+              }),
             })
           );
         } else if (block.type === "table") {
@@ -299,7 +355,6 @@ export async function buildWordDocumentBlob(
           const cellPadX = isWideDenseTable ? 50 : 90;
           const cellPadY = isWideDenseTable ? 45 : 65;
 
-          // Compute exact DXA column widths from PDF grid proportions (or equal fallback)
           const ratios =
             block.colWidthsRatio && block.colWidthsRatio.length === colCount
               ? block.colWidthsRatio
@@ -326,6 +381,9 @@ export async function buildWordDocumentBlob(
             }
           }
 
+          const hasDetectedHeaderShading =
+            block.cellShading?.[0]?.some((hex) => Boolean(hex)) ?? false;
+
           const tableRows = block.rows.map((row, rowIdx) => {
             const isHeader = Boolean(block.hasHeader ?? true) && rowIdx === 0;
             const rowCells: InstanceType<typeof TableCell>[] = [];
@@ -340,15 +398,21 @@ export async function buildWordDocumentBlob(
                 spanWidthDxa += colWidthsDxa[cIdx + s];
               }
 
+              const detectedFill = block.cellShading?.[rowIdx]?.[cIdx];
+              const fillHex =
+                detectedFill ?? (isHeader && !hasDetectedHeaderShading ? "F1F5F9" : undefined);
+              const cellRuns = block.cellRuns?.[rowIdx]?.[cIdx];
+              const cellColor = textColorForFill(fillHex);
+
               rowCells.push(
                 new TableCell({
                   columnSpan: span > 1 ? span : undefined,
                   width: { size: spanWidthDxa, type: WidthType.DXA },
-                  shading: isHeader
+                  shading: fillHex
                     ? {
                         type: ShadingType.CLEAR,
                         color: "auto",
-                        fill: "F1F5F9",
+                        fill: fillHex,
                       }
                     : undefined,
                   margins: { top: cellPadY, bottom: cellPadY, left: cellPadX, right: cellPadX },
@@ -362,15 +426,11 @@ export async function buildWordDocumentBlob(
                     new Paragraph({
                       alignment: mapAlignment(colAlign),
                       spacing: { before: 0, after: 0 },
-                      children: [
-                        new TextRun({
-                          text: cellText,
-                          bold: isHeader,
-                          font: "Calibri",
-                          size: cellFontHalfPt,
-                          color: "111827",
-                        }),
-                      ],
+                      children: makeTextRuns(cellText, cellRuns, {
+                        size: cellFontHalfPt,
+                        color: cellColor,
+                        defaultBold: isHeader,
+                      }),
                     }),
                   ],
                 })
@@ -434,6 +494,67 @@ export async function buildWordDocumentBlob(
   const doc = new Document({
     creator: "PDFNauta by JoApps",
     description: `Documento convertido 100% en tu navegador con PDFNauta (${modeLabel})`,
+    numbering: {
+      config: [
+        {
+          reference: "pdfnauta-bullet",
+          levels: [
+            {
+              level: 0,
+              format: LevelFormat.BULLET,
+              text: "\u2022",
+              alignment: AlignmentType.LEFT,
+              style: { paragraph: { indent: { left: 480, hanging: 240 } } },
+            },
+            {
+              level: 1,
+              format: LevelFormat.BULLET,
+              text: "\u25E6",
+              alignment: AlignmentType.LEFT,
+              style: { paragraph: { indent: { left: 840, hanging: 240 } } },
+            },
+          ],
+        },
+        {
+          reference: "pdfnauta-decimal",
+          levels: [
+            {
+              level: 0,
+              format: LevelFormat.DECIMAL,
+              text: "%1.",
+              alignment: AlignmentType.LEFT,
+              style: { paragraph: { indent: { left: 480, hanging: 240 } } },
+            },
+            {
+              level: 1,
+              format: LevelFormat.LOWER_LETTER,
+              text: "%2)",
+              alignment: AlignmentType.LEFT,
+              style: { paragraph: { indent: { left: 840, hanging: 240 } } },
+            },
+          ],
+        },
+        {
+          reference: "pdfnauta-lower-letter",
+          levels: [
+            {
+              level: 0,
+              format: LevelFormat.LOWER_LETTER,
+              text: "%1)",
+              alignment: AlignmentType.LEFT,
+              style: { paragraph: { indent: { left: 480, hanging: 240 } } },
+            },
+            {
+              level: 1,
+              format: LevelFormat.LOWER_ROMAN,
+              text: "%2)",
+              alignment: AlignmentType.LEFT,
+              style: { paragraph: { indent: { left: 840, hanging: 240 } } },
+            },
+          ],
+        },
+      ],
+    },
     sections,
   });
 

@@ -2,14 +2,21 @@
 
 import type { PDFPageProxy } from "pdfjs-dist";
 import { getPdfJs } from "@/lib/pdf-client";
-import type { BoundingBox, VectorGridRegion } from "@/lib/pdf-to-excel/types";
+import type { BoundingBox, PdfToken, VectorGridRegion } from "@/lib/pdf-to-excel/types";
 import type { OperatorComplexityStats } from "@/lib/pdf-to-word/page-classifier";
 import type {
   CapturedWordGraphic,
   DetectedGraphicBox,
+  FilledColorRect,
 } from "@/lib/pdf-to-word/types";
 
 type Mat6 = [number, number, number, number, number, number];
+
+interface GraphicsState {
+  ctm: Mat6;
+  fillHex: string;
+  fillChromatic: boolean;
+}
 
 const REGION_RENDER_DPI = 200;
 const FULL_PAGE_RENDER_DPI = 240;
@@ -44,6 +51,58 @@ function overlapRatio(inner: BoundingBox, outer: BoundingBox): number {
   const iy = Math.max(0, Math.min(inner.y1, outer.y1) - Math.max(inner.y0, outer.y0));
   const area = Math.max(1, (inner.x1 - inner.x0) * (inner.y1 - inner.y0));
   return (ix * iy) / area;
+}
+
+function toHexByte(v: number): string {
+  const clamped = Math.max(0, Math.min(255, Math.round(v)));
+  return clamped.toString(16).padStart(2, "0").toUpperCase();
+}
+
+function rgbToFillInfo(rIn: number, gIn: number, bIn: number): { hex: string; chromatic: boolean } {
+  // Handle both 0..1 float inputs and 0..255 byte inputs cleanly
+  const scale = rIn <= 1 && gIn <= 1 && bIn <= 1 && (rIn > 0 || gIn > 0 || bIn > 0) ? 255 : 1;
+  const r = Math.max(0, Math.min(255, Math.round(rIn * scale)));
+  const g = Math.max(0, Math.min(255, Math.round(gIn * scale)));
+  const b = Math.max(0, Math.min(255, Math.round(bIn * scale)));
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  return {
+    hex: `${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`,
+    chromatic: max - min >= 22,
+  };
+}
+
+function parseRgbArgs(args: unknown): { hex: string; chromatic: boolean } | null {
+  if (!args) return null;
+  if (Array.isArray(args) && args.length === 1 && typeof args[0] === "string") {
+    const hexMatch = args[0].replace("#", "").trim();
+    if (/^[0-9a-fA-F]{6}$/.test(hexMatch)) {
+      const r = parseInt(hexMatch.slice(0, 2), 16);
+      const g = parseInt(hexMatch.slice(2, 4), 16);
+      const b = parseInt(hexMatch.slice(4, 6), 16);
+      return rgbToFillInfo(r, g, b);
+    }
+  }
+  const arr =
+    args instanceof Uint8ClampedArray || args instanceof Uint8Array
+      ? Array.from(args)
+      : Array.isArray(args)
+        ? args.length === 1 && (Array.isArray(args[0]) || args[0] instanceof Uint8ClampedArray)
+          ? Array.from(args[0] as ArrayLike<number>)
+          : args
+        : null;
+  if (arr && arr.length >= 3) {
+    return rgbToFillInfo(Number(arr[0]), Number(arr[1]), Number(arr[2]));
+  }
+  return null;
+}
+
+function isNearWhiteHex(hex: string): boolean {
+  if (hex.length !== 6) return true;
+  const r = parseInt(hex.slice(0, 2), 16);
+  const g = parseInt(hex.slice(2, 4), 16);
+  const b = parseInt(hex.slice(4, 6), 16);
+  return r >= 248 && g >= 248 && b >= 248;
 }
 
 /**
@@ -82,9 +141,14 @@ export function inferHorizontalAlignment(
 }
 
 /**
- * Single-pass inspection of a PDF page's operator list returning BOTH:
+ * Single-pass inspection of a PDF page's operator list returning:
  * 1. Exact complexity stats for the page classifier.
- * 2. Deduplicated & composition-merged graphic regions (raster images + vector diagrams/logos).
+ * 2. Deduplicated & composition-merged graphic regions:
+ *    - Embedded raster images
+ *    - Vector diagrams (curves, polygons, arrows)
+ *    - Vector charts (bar charts, column charts, colored shapes + axes outside tables!)
+ * 3. All filled non-white rectangles (`filledRects`) so table reconstruction preserves
+ *    real `<w:shd>` background shading on headers, totals rows, and highlighted cells!
  */
 export async function inspectPageGraphicsAndOperators(
   page: PDFPageProxy,
@@ -92,6 +156,7 @@ export async function inspectPageGraphicsAndOperators(
 ): Promise<{
   opStats: OperatorComplexityStats;
   graphics: DetectedGraphicBox[];
+  filledRects: FilledColorRect[];
 }> {
   const pdfjs = await getPdfJs();
   const OPS = pdfjs.OPS;
@@ -102,6 +167,8 @@ export async function inspectPageGraphicsAndOperators(
 
   const rawImageBoxes: BoundingBox[] = [];
   const vectorGraphicBoxes: BoundingBox[] = [];
+  const filledRects: FilledColorRect[] = [];
+  const nonTableLineBoxes: BoundingBox[] = [];
   let curvePathCount = 0;
   let diagonalPathCount = 0;
   let hLineCount = 0;
@@ -110,8 +177,12 @@ export async function inspectPageGraphicsAndOperators(
 
   try {
     const opList = await page.getOperatorList();
-    let ctm: Mat6 = [1, 0, 0, 1, 0, 0];
-    const stack: Mat6[] = [];
+    let state: GraphicsState = {
+      ctm: [1, 0, 0, 1, 0, 0],
+      fillHex: "000000",
+      fillChromatic: false,
+    };
+    const stack: GraphicsState[] = [];
     const maxOps = Math.min(opList.fnArray.length, 80_000);
 
     for (let i = 0; i < maxOps; i++) {
@@ -119,14 +190,26 @@ export async function inspectPageGraphicsAndOperators(
       const args = opList.argsArray[i];
 
       if (fn === OPS.save) {
-        stack.push([...ctm] as Mat6);
+        stack.push({
+          ctm: [...state.ctm] as Mat6,
+          fillHex: state.fillHex,
+          fillChromatic: state.fillChromatic,
+        });
       } else if (fn === OPS.restore) {
-        ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+        state = stack.pop() || {
+          ctm: [1, 0, 0, 1, 0, 0],
+          fillHex: "000000",
+          fillChromatic: false,
+        };
       } else if (fn === OPS.paintFormXObjectBegin) {
-        stack.push([...ctm] as Mat6);
+        stack.push({
+          ctm: [...state.ctm] as Mat6,
+          fillHex: state.fillHex,
+          fillChromatic: state.fillChromatic,
+        });
         const m = Array.isArray(args) && Array.isArray(args[0]) ? args[0] : null;
         if (m && m.length >= 6) {
-          ctm = multiplyMatrix(ctm, [
+          state.ctm = multiplyMatrix(state.ctm, [
             Number(m[0]),
             Number(m[1]),
             Number(m[2]),
@@ -136,9 +219,13 @@ export async function inspectPageGraphicsAndOperators(
           ]);
         }
       } else if (fn === OPS.paintFormXObjectEnd) {
-        ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+        state = stack.pop() || {
+          ctm: [1, 0, 0, 1, 0, 0],
+          fillHex: "000000",
+          fillChromatic: false,
+        };
       } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
-        ctm = multiplyMatrix(ctm, [
+        state.ctm = multiplyMatrix(state.ctm, [
           Number(args[0]),
           Number(args[1]),
           Number(args[2]),
@@ -146,6 +233,29 @@ export async function inspectPageGraphicsAndOperators(
           Number(args[4]),
           Number(args[5]),
         ]);
+      } else if (fn === OPS.setFillRGBColor) {
+        const parsed = parseRgbArgs(args);
+        if (parsed) {
+          state.fillHex = parsed.hex;
+          state.fillChromatic = parsed.chromatic;
+        }
+      } else if (fn === OPS.setFillGray && Array.isArray(args) && args.length >= 1) {
+        const gVal = Number(args[0]);
+        const byte = gVal <= 1 ? Math.round(gVal * 255) : Math.round(gVal);
+        const h = toHexByte(byte);
+        state.fillHex = `${h}${h}${h}`;
+        state.fillChromatic = false;
+      } else if (fn === OPS.setFillCMYKColor && Array.isArray(args) && args.length >= 4) {
+        const c = Number(args[0]);
+        const m = Number(args[1]);
+        const y = Number(args[2]);
+        const k = Number(args[3]);
+        const r = 255 * (1 - c) * (1 - k);
+        const g = 255 * (1 - m) * (1 - k);
+        const b = 255 * (1 - y) * (1 - k);
+        const info = rgbToFillInfo(r, g, b);
+        state.fillHex = info.hex;
+        state.fillChromatic = info.chromatic;
       } else if (
         fn === OPS.paintImageXObject ||
         fn === OPS.paintInlineImageXObject ||
@@ -153,10 +263,10 @@ export async function inspectPageGraphicsAndOperators(
         fn === OPS.paintImageXObjectRepeat
       ) {
         const corners = [
-          applyPoint(ctm, 0, 0),
-          applyPoint(ctm, 1, 0),
-          applyPoint(ctm, 0, 1),
-          applyPoint(ctm, 1, 1),
+          applyPoint(state.ctm, 0, 0),
+          applyPoint(state.ctm, 1, 0),
+          applyPoint(state.ctm, 0, 1),
+          applyPoint(state.ctm, 1, 1),
         ];
         const xs = corners.map((c) => c[0]);
         const ys = corners.map((c) => pageH - c[1]);
@@ -167,11 +277,26 @@ export async function inspectPageGraphicsAndOperators(
         const w = x1 - x0;
         const h = y1 - y0;
 
-        // Keep even small icons/badges (>= 14x14 pt) so icons never disappear!
         if (w >= 14 && h >= 14) {
           rawImageBoxes.push({ x0, y0, x1, y1 });
         }
       } else if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {
+        const nextFn = i + 1 < maxOps ? opList.fnArray[i + 1] : -1;
+        const isFilled =
+          nextFn === OPS.fill ||
+          nextFn === OPS.eoFill ||
+          nextFn === OPS.fillStroke ||
+          nextFn === OPS.eoFillStroke ||
+          nextFn === OPS.closeFillStroke ||
+          nextFn === OPS.closeEOFillStroke;
+        const isStroked =
+          nextFn === OPS.stroke ||
+          nextFn === OPS.closeStroke ||
+          nextFn === OPS.fillStroke ||
+          nextFn === OPS.eoFillStroke ||
+          nextFn === OPS.closeFillStroke ||
+          nextFn === OPS.closeEOFillStroke;
+
         const subOps: number[] = args[0] || [];
         const coords: number[] = args[1] || [];
         let ci = 0;
@@ -181,11 +306,13 @@ export async function inspectPageGraphicsAndOperators(
         let maxY = -Infinity;
         let hasCurve = false;
         let hasDiag = false;
+        let pathHLines = 0;
+        let pathVLines = 0;
         let cx = 0;
         let cy = 0;
 
         const includePt = (px: number, pyPdf: number) => {
-          const [tx, tyPdf] = applyPoint(ctm, px, pyPdf);
+          const [tx, tyPdf] = applyPoint(state.ctm, px, pyPdf);
           const ty = pageH - tyPdf;
           if (tx < minX) minX = tx;
           if (tx > maxX) maxX = tx;
@@ -202,13 +329,19 @@ export async function inspectPageGraphicsAndOperators(
           } else if (op === OPS.lineTo) {
             const nx = coords[ci++];
             const ny = coords[ci++];
-            const [ax, ay] = applyPoint(ctm, cx, cy);
-            const [bx, by] = applyPoint(ctm, nx, ny);
+            const [ax, ay] = applyPoint(state.ctm, cx, cy);
+            const [bx, by] = applyPoint(state.ctm, nx, ny);
             const dx = Math.abs(bx - ax);
             const dy = Math.abs(by - ay);
-            if (dx > 8 && dy <= 1.5) hLineCount++;
-            else if (dy > 8 && dx <= 1.5) vLineCount++;
-            else if (dx > 3 && dy > 3) hasDiag = true;
+            if (dx > 8 && dy <= 1.5) {
+              hLineCount++;
+              pathHLines++;
+            } else if (dy > 8 && dx <= 1.5) {
+              vLineCount++;
+              pathVLines++;
+            } else if (dx > 3 && dy > 3) {
+              hasDiag = true;
+            }
             includePt(nx, ny);
             cx = nx;
             cy = ny;
@@ -231,8 +364,8 @@ export async function inspectPageGraphicsAndOperators(
             const ry = coords[ci++];
             const rw = coords[ci++];
             const rh = coords[ci++];
-            const [ax, ay] = applyPoint(ctm, rx, ry);
-            const [bx, by] = applyPoint(ctm, rx + rw, ry + rh);
+            const [ax, ay] = applyPoint(state.ctm, rx, ry);
+            const [bx, by] = applyPoint(state.ctm, rx + rw, ry + rh);
             const absW = Math.abs(bx - ax);
             const absH = Math.abs(by - ay);
             if (absH <= 3.5 && absW >= 12) hLineCount++;
@@ -245,7 +378,7 @@ export async function inspectPageGraphicsAndOperators(
         if (hasCurve) curvePathCount++;
         if (hasDiag) diagonalPathCount++;
 
-        if ((hasCurve || hasDiag) && Number.isFinite(minX)) {
+        if (Number.isFinite(minX)) {
           const box: BoundingBox = {
             x0: Math.max(0, minX),
             y0: Math.max(0, minY),
@@ -254,18 +387,47 @@ export async function inspectPageGraphicsAndOperators(
           };
           const bw = box.x1 - box.x0;
           const bh = box.y1 - box.y0;
-          if (bw >= 3 && bh >= 3 && bw * bh < pageArea * 0.85) {
+          const boxArea = bw * bh;
+
+          // Record non-white filled shapes (both for table cell <w:shd> and for vector bar charts!)
+          if (
+            isFilled &&
+            bw >= 6 &&
+            bh >= 6 &&
+            boxArea < pageArea * 0.72 &&
+            !isNearWhiteHex(state.fillHex)
+          ) {
+            filledRects.push({
+              ...box,
+              fillHex: state.fillHex,
+              isChromatic: state.fillChromatic,
+            });
+          }
+
+          if ((hasCurve || hasDiag) && bw >= 3 && bh >= 3 && boxArea < pageArea * 0.85) {
             vectorGraphicBoxes.push(box);
+          }
+
+          // Track stroked axis / grid / frame lines outside tables for chart clustering
+          if (
+            isStroked &&
+            (pathHLines > 0 || pathVLines > 0) &&
+            (bw >= 24 || bh >= 24) &&
+            boxArea < pageArea * 0.72
+          ) {
+            const insideTable = tableGridRegions.some((tg) => overlapRatio(box, tg) >= 0.45);
+            if (!insideTable) {
+              nonTableLineBoxes.push(box);
+            }
           }
         }
       }
     }
   } catch {
-    // Non-fatal: return empty graphic stats
+    // Non-fatal: return partial graphic stats
   }
 
-  // 1. Merge overlapping / overlaid raster images (e.g. photo + overlaid step badge or alpha mask)
-  // so related visual elements stay intact as ONE composition and never duplicate!
+  // 1. Merge overlapping / overlaid raster images
   const mergedImages: DetectedGraphicBox[] = [];
   if (rawImageBoxes.length > 0) {
     const visited = new Array(rawImageBoxes.length).fill(false);
@@ -314,36 +476,89 @@ export async function inspectPageGraphicsAndOperators(
     }
   }
 
-  // 2. Cluster non-axis vector paths outside clean tables into cohesive logos/diagrams
-  const outsideTableVectors = vectorGraphicBoxes.filter(
-    (vb) => !tableGridRegions.some((tg) => overlapRatio(vb, tg) >= 0.5)
-  );
-  const diagrams: DetectedGraphicBox[] = [];
-  if (outsideTableVectors.length >= 6) {
-    const visited = new Array(outsideTableVectors.length).fill(false);
-    const pad = 16;
+  // 2. Detect vector charts (bar charts / colored shapes + axes) & vector diagrams outside tables!
+  interface GraphicPrimitive extends BoundingBox {
+    kind: "filled-bar" | "curve" | "axis";
+    chromatic: boolean;
+  }
 
-    for (let i = 0; i < outsideTableVectors.length; i++) {
+  const primitives: GraphicPrimitive[] = [];
+  for (const fr of filledRects) {
+    const insideTable = tableGridRegions.some((tg) => overlapRatio(fr, tg) >= 0.4);
+    if (insideTable) continue;
+    const bw = fr.x1 - fr.x0;
+    const bh = fr.y1 - fr.y0;
+    // Skip thin horizontal banner underlines / header strips
+    if (bh <= 4 || bw <= 4) continue;
+    // Skip wide title banners / callout header bars (e.g. dark header boxes containing editable titles)
+    if (bw >= pageW * 0.42 && bh <= 68) continue;
+    primitives.push({
+      x0: fr.x0,
+      y0: fr.y0,
+      x1: fr.x1,
+      y1: fr.y1,
+      kind: "filled-bar",
+      chromatic: fr.isChromatic,
+    });
+  }
+
+  for (const vb of vectorGraphicBoxes) {
+    const insideTable = tableGridRegions.some((tg) => overlapRatio(vb, tg) >= 0.5);
+    if (!insideTable) {
+      primitives.push({
+        ...vb,
+        kind: "curve",
+        chromatic: false,
+      });
+    }
+  }
+
+  for (const lb of nonTableLineBoxes) {
+    primitives.push({
+      ...lb,
+      kind: "axis",
+      chromatic: false,
+    });
+  }
+
+  const diagrams: DetectedGraphicBox[] = [];
+  let coloredChartCount = 0;
+
+  if (primitives.length >= 2) {
+    const visited = new Array(primitives.length).fill(false);
+    const pad = 48; // Bridges spacing between adjacent bars in a bar chart & axes
+
+    for (let i = 0; i < primitives.length; i++) {
       if (visited[i]) continue;
       visited[i] = true;
       const queue = [i];
-      let count = 0;
-      let x0 = outsideTableVectors[i].x0;
-      let y0 = outsideTableVectors[i].y0;
-      let x1 = outsideTableVectors[i].x1;
-      let y1 = outsideTableVectors[i].y1;
+      let filledCount = 0;
+      let chromaticCount = 0;
+      let curveCount = 0;
+      let axisCount = 0;
+      let x0 = primitives[i].x0;
+      let y0 = primitives[i].y0;
+      let x1 = primitives[i].x1;
+      let y1 = primitives[i].y1;
 
       while (queue.length > 0) {
         const idx = queue.shift()!;
-        const curr = outsideTableVectors[idx];
-        count++;
+        const curr = primitives[idx];
+        if (curr.kind === "filled-bar") {
+          filledCount++;
+          if (curr.chromatic) chromaticCount++;
+        } else if (curr.kind === "curve") {
+          curveCount++;
+        } else {
+          axisCount++;
+        }
         x0 = Math.min(x0, curr.x0);
         y0 = Math.min(y0, curr.y0);
         x1 = Math.max(x1, curr.x1);
         y1 = Math.max(y1, curr.y1);
 
-        for (let j = 0; j < outsideTableVectors.length; j++) {
-          if (!visited[j] && boxesOverlap(curr, outsideTableVectors[j], pad)) {
+        for (let j = 0; j < primitives.length; j++) {
+          if (!visited[j] && boxesOverlap(curr, primitives[j], pad)) {
             visited[j] = true;
             queue.push(j);
           }
@@ -352,21 +567,28 @@ export async function inspectPageGraphicsAndOperators(
 
       const w = x1 - x0;
       const h = y1 - y0;
-      const candidate: DetectedGraphicBox = {
-        kind: "diagram",
-        x0: Math.max(0, x0 - 4),
-        y0: Math.max(0, y0 - 4),
-        x1: Math.min(pageW, x1 + 4),
-        y1: Math.min(pageH, y1 + 4),
-        areaRatio: Math.min(1, (w * h) / pageArea),
-        memberCount: count,
-      };
+      const isVectorChart =
+        (filledCount >= 3 && chromaticCount >= 2 && w >= 65 && h >= 48) ||
+        (filledCount >= 2 && chromaticCount >= 2 && axisCount >= 1 && w >= 65 && h >= 48);
+      const isVectorDiagram = curveCount >= 8 && w >= 42 && h >= 32;
 
-      const coveredByImage = mergedImages.some(
-        (img) => overlapRatio(candidate, img) >= 0.65
-      );
-      if (count >= 6 && w >= 32 && h >= 22 && !coveredByImage) {
-        diagrams.push(candidate);
+      if (isVectorChart || isVectorDiagram) {
+        const candidate: DetectedGraphicBox = {
+          kind: "diagram",
+          x0: Math.max(0, x0 - 6),
+          y0: Math.max(0, y0 - 6),
+          x1: Math.min(pageW, x1 + 6),
+          y1: Math.min(pageH, y1 + 6),
+          areaRatio: Math.min(1, (w * h) / pageArea),
+          memberCount: filledCount + curveCount + axisCount,
+        };
+        const coveredByImage = mergedImages.some(
+          (img) => overlapRatio(candidate, img) >= 0.65
+        );
+        if (!coveredByImage) {
+          diagrams.push(candidate);
+          if (isVectorChart) coloredChartCount++;
+        }
       }
     }
   }
@@ -380,9 +602,104 @@ export async function inspectPageGraphicsAndOperators(
       hLineCount,
       vLineCount,
       rectCount,
+      coloredChartCount,
     },
     graphics: [...mergedImages, ...diagrams].sort((a, b) => a.y0 - b.y0),
+    filledRects,
   };
+}
+
+/**
+ * Expands detected vector chart/diagram bounding boxes to cleanly include attached
+ * axis ticks, bar values, category labels, and legends so:
+ * 1. The cropped PNG shows the complete chart with readable axes/labels (no clipping).
+ * 2. Those floating axis/value tokens are excluded from the editable Word text flow.
+ * Never absorbs full body paragraphs or section headings outside the chart!
+ */
+export function expandChartRegionsWithLabels(
+  graphics: DetectedGraphicBox[],
+  tokens: PdfToken[],
+  pageWidth: number,
+  pageHeight: number
+): DetectedGraphicBox[] {
+  if (graphics.length === 0 || tokens.length === 0) return graphics;
+
+  // Group tokens by horizontal line so we never absorb part of a full-width prose sentence or heading
+  const lineWidths = new Map<PdfToken, { lineW: number; lineChars: number; maxFs: number }>();
+  const lineGroups: PdfToken[][] = [];
+  for (const tok of [...tokens].sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0)) {
+    const yc = (tok.y0 + tok.y1) / 2;
+    const match = lineGroups.find((g) => {
+      const gyc = (g[0].y0 + g[0].y1) / 2;
+      return Math.abs(gyc - yc) <= Math.max(4, tok.fontSize * 0.5);
+    });
+    if (match) match.push(tok);
+    else lineGroups.push([tok]);
+  }
+  for (const g of lineGroups) {
+    const minX = Math.min(...g.map((t) => t.x0));
+    const maxX = Math.max(...g.map((t) => t.x1));
+    const lineChars = g.reduce((s, t) => s + t.text.trim().length, 0);
+    const maxFs = Math.max(...g.map((t) => t.fontSize));
+    const info = { lineW: maxX - minX, lineChars, maxFs };
+    for (const t of g) lineWidths.set(t, info);
+  }
+
+  return graphics.map((g) => {
+    if (g.kind !== "diagram" || g.x1 - g.x0 < 60 || g.y1 - g.y0 < 45) return g;
+
+    let x0 = g.x0;
+    let y0 = g.y0;
+    let x1 = g.x1;
+    let y1 = g.y1;
+
+    // Two passes to absorb Y-axis numbers (left), X-axis categories (bottom), and bar values (top)
+    for (let pass = 0; pass < 2; pass++) {
+      for (const tok of tokens) {
+        const text = tok.text.trim();
+        if (!text) continue;
+        const info = lineWidths.get(tok);
+        // Never absorb long prose lines or large section titles
+        if (text.length > 26) continue;
+        if (info && (info.lineChars > 32 || (info.lineW > pageWidth * 0.5 && info.lineChars > 24))) continue;
+        if (info && info.maxFs >= 13.5 && text.length > 10 && tok.y1 < y0 - 6) continue;
+
+        const withinLeftTickBand =
+          tok.x1 >= x0 - 44 && tok.x0 <= x1 + 12 && tok.y1 >= y0 - 12 && tok.y0 <= y1 + 12;
+        const withinBottomAxisBand =
+          tok.x1 >= x0 - 24 && tok.x0 <= x1 + 24 && tok.y0 >= y1 - 8 && tok.y0 <= y1 + 28;
+        const withinTopValueBand =
+          tok.x1 >= x0 - 12 && tok.x0 <= x1 + 12 && tok.y1 >= y0 - 22 && tok.y1 <= y0 + 8;
+        const withinRightLegendBand =
+          tok.x0 >= x1 - 6 && tok.x0 <= x1 + 48 && tok.y1 >= y0 - 8 && tok.y0 <= y1 + 8;
+
+        if (
+          withinLeftTickBand ||
+          withinBottomAxisBand ||
+          withinTopValueBand ||
+          withinRightLegendBand
+        ) {
+          x0 = Math.min(x0, tok.x0 - 6);
+          y0 = Math.min(y0, tok.y0 - 6);
+          x1 = Math.max(x1, tok.x1 + 6);
+          y1 = Math.max(y1, tok.y1 + 6);
+        }
+      }
+    }
+
+    const nx0 = Math.max(0, x0 - 4);
+    const ny0 = Math.max(0, y0 - 4);
+    const nx1 = Math.min(pageWidth, x1 + 4);
+    const ny1 = Math.min(pageHeight, y1 + 4);
+    return {
+      ...g,
+      x0: nx0,
+      y0: ny0,
+      x1: nx1,
+      y1: ny1,
+      areaRatio: Math.min(1, ((nx1 - nx0) * (ny1 - ny0)) / Math.max(1, pageWidth * pageHeight)),
+    };
+  });
 }
 
 function isCanvasMostlyBlank(canvas: HTMLCanvasElement): boolean {
@@ -436,7 +753,7 @@ async function canvasToGraphicBytes(
 
 /**
  * Renders the PDF page once at crisp resolution (200 DPI) and crops every detected image,
- * vector diagram, or visual table region cleanly with exact aspect ratio preserved.
+ * vector chart/diagram, or visual table region cleanly with exact aspect ratio preserved.
  */
 export async function captureGraphicRegionsFromPage(
   page: PDFPageProxy,
@@ -560,7 +877,6 @@ export async function renderFullPageForWord(
     if (isCanvasMostlyBlank(canvas)) return null;
 
     const { data, format } = await canvasToGraphicBytes(canvas, preferLosslessPng);
-    // Fit exact page ratio inside printable box with a 3px safety buffer against overflow
     const safeW = Math.max(48, printableWidthPt * (96 / 72) - 4);
     const safeH = Math.max(48, printableHeightPt * (96 / 72) - 4);
     const aspect = baseVp.width / Math.max(1, baseVp.height);

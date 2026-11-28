@@ -22,6 +22,7 @@ export interface OperatorComplexityStats {
   hLineCount: number;
   vLineCount: number;
   rectCount: number;
+  coloredChartCount: number;
 }
 
 export interface TableReliabilityResult {
@@ -273,6 +274,7 @@ export function buildPageComplexityMetrics(params: {
     hLineCount: opStats.hLineCount,
     vLineCount: opStats.vLineCount,
     rectCount: opStats.rectCount,
+    coloredChartCount: opStats.coloredChartCount,
     textNearImageCount,
     textNearImageRatio: Number(textNearImageRatio.toFixed(3)),
     textInsideImageCount,
@@ -435,6 +437,7 @@ export function classifyDigitalPage(
   } else if (
     metrics.rawImageCount > 0 ||
     metrics.mergedGraphicCount > 0 ||
+    metrics.coloredChartCount > 0 ||
     metrics.vectorTableCount > 0 ||
     nonAxisVectors >= 12 ||
     metrics.multiColumnBandRatio >= 0.35
@@ -452,6 +455,7 @@ export function classifyDigitalPage(
     const hasVisualDesign =
       category !== "simple" ||
       metrics.rawImageCount > 0 ||
+      metrics.coloredChartCount > 0 ||
       metrics.curvePathCount + metrics.diagonalPathCount + metrics.rectCount >= 4 ||
       metrics.hLineCount + metrics.vLineCount >= 4 ||
       metrics.multiColumnBandRatio >= 0.15;
@@ -476,9 +480,11 @@ export function classifyDigitalPage(
       strategy = "editable-mixed";
       if (reasons.length === 0) {
         reasons.push(
-          metrics.vectorTableCount > 0
-            ? "Página mixta con tabla estructurada y texto editable"
-            : "Página mixta con texto editable e imágenes conservadas"
+          metrics.coloredChartCount > 0
+            ? `Página mixta con texto editable y ${metrics.coloredChartCount} gráfico(s) vectorial(es) conservado(s)`
+            : metrics.vectorTableCount > 0
+              ? "Página mixta con tabla estructurada y texto editable"
+              : "Página mixta con texto editable e imágenes conservadas"
         );
       }
     } else {

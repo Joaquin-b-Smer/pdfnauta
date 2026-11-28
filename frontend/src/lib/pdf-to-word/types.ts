@@ -18,6 +18,23 @@ export interface ConversionProgress {
   usingOcr?: boolean;
 }
 
+export interface StyledTextRun {
+  text: string;
+  bold: boolean;
+  italic: boolean;
+}
+
+export interface StyledPdfToken extends PdfToken {
+  isItalic?: boolean;
+}
+
+export interface FilledColorRect extends BoundingBox {
+  /** 6-digit uppercase hex RRGGBB (e.g. "1D4ED8", "E2E8F0") */
+  fillHex: string;
+  /** True when the fill has noticeable color saturation (not white/gray/black) */
+  isChromatic: boolean;
+}
+
 export interface DetectedGraphicBox extends BoundingBox {
   kind: "image" | "diagram" | "table-visual";
   areaRatio: number;
@@ -41,19 +58,24 @@ export interface CapturedWordGraphic {
 
 export type CellAlignment = "left" | "center" | "right";
 
+export type ListKind = "bullet" | "decimal" | "lowerLetter";
+
 export type StructuredBlock =
   | {
       type: "heading";
       y0: number;
-      level: 1 | 2;
+      level: 1 | 2 | 3;
       text: string;
+      runs?: StyledTextRun[];
       alignment?: CellAlignment;
     }
   | {
       type: "paragraph";
       y0: number;
       text: string;
+      runs?: StyledTextRun[];
       isBold?: boolean;
+      isItalic?: boolean;
       fontSizePt?: number;
       alignment?: CellAlignment;
     }
@@ -61,13 +83,19 @@ export type StructuredBlock =
       type: "list";
       y0: number;
       text: string;
+      runs?: StyledTextRun[];
       marker: string;
+      listKind?: ListKind;
       indentLevel?: number;
     }
   | {
       type: "table";
       y0: number;
       rows: string[][];
+      /** Optional per-cell styled runs [row][col] preserving exact PDF bold/italic */
+      cellRuns?: StyledTextRun[][][];
+      /** Optional per-cell background fill hex [row][col] (e.g. "E2E8F0") */
+      cellShading?: (string | undefined)[][];
       merges?: TableMergeRange[];
       hasHeader?: boolean;
       colAlignments?: CellAlignment[];
@@ -98,6 +126,7 @@ export interface PageComplexityMetrics {
   hLineCount: number;
   vLineCount: number;
   rectCount: number;
+  coloredChartCount: number;
   textNearImageCount: number;
   textNearImageRatio: number;
   textInsideImageCount: number;
@@ -143,7 +172,7 @@ export interface PdfToWordResult {
 }
 
 export interface NativePageExtraction {
-  tokens: PdfToken[];
+  tokens: StyledPdfToken[];
   pageWidth: number;
   pageHeight: number;
   meaningfulChars: number;

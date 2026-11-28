@@ -13,6 +13,7 @@ import {
 } from "@/lib/pdf-to-word/docx-builder";
 import {
   captureGraphicRegionsFromPage,
+  expandChartRegionsWithLabels,
   inspectPageGraphicsAndOperators,
   renderFullPageForWord,
 } from "@/lib/pdf-to-word/image-extractor";
@@ -38,6 +39,8 @@ import type {
   PageConversionDecision,
   PdfToWordResult,
   StructuredBlock,
+  StyledPdfToken,
+  StyledTextRun,
   WordPageSectionData,
 } from "@/lib/pdf-to-word/types";
 
@@ -296,24 +299,33 @@ export async function convertPdfToWordClientSide(
       if (!needsOcr) {
         textPages++;
 
-        // Step 1: Detect Word-resilient vector table grids + operator/graphic stats
+        // Step 1: Detect Word-resilient vector table grids + operator/graphic/chart/shading stats
         const wordGrids = await detectWordVectorGrids(page);
-        const { opStats, graphics: detectedGraphics } =
-          await inspectPageGraphicsAndOperators(page, wordGrids.gridRegions);
+        let {
+          opStats,
+          graphics: rawDetectedGraphics,
+          filledRects,
+        } = await inspectPageGraphicsAndOperators(page, wordGrids.gridRegions);
 
-        // Step 2: Extract structured cell-by-cell tables from each vector grid and score reliability
+        // Step 2: Extract structured cell-by-cell tables (with exact per-cell bold/italic & shading!)
         const tableEvaluations: Array<{
           region: VectorGridRegion;
           rows: string[][];
+          cellRuns: StyledTextRun[][][];
+          cellShading: (string | undefined)[][];
           colWidthsRatio: number[];
           colAlignments: CellAlignment[];
           hasHeader: boolean;
-          consumedTokens: PdfToken[];
+          consumedTokens: StyledPdfToken[];
           reliable: boolean;
         }> = [];
 
         for (const region of wordGrids.gridRegions) {
-          const extracted = extractStructuredTableFromWordGrid(region, native.tokens);
+          const extracted = extractStructuredTableFromWordGrid(
+            region,
+            native.tokens,
+            filledRects
+          );
           const reliability = evaluateTableReliability({
             region,
             rows: extracted.rows,
@@ -325,6 +337,8 @@ export async function convertPdfToWordClientSide(
             tableEvaluations.push({
               region,
               rows: extracted.rows,
+              cellRuns: extracted.cellRuns,
+              cellShading: extracted.cellShading,
               colWidthsRatio: extracted.colWidthsRatio,
               colAlignments: extracted.colAlignments,
               hasHeader: extracted.hasHeader,
@@ -335,6 +349,22 @@ export async function convertPdfToWordClientSide(
         }
 
         const realTableRegions = tableEvaluations.map((te) => te.region);
+        // If any candidate grid was rejected as NOT a real table (e.g. chart axes + gridlines),
+        // re-evaluate graphics against confirmed real tables only so vector charts are NEVER suppressed!
+        if (realTableRegions.length < wordGrids.gridRegions.length) {
+          const reinspected = await inspectPageGraphicsAndOperators(page, realTableRegions);
+          opStats = reinspected.opStats;
+          rawDetectedGraphics = reinspected.graphics;
+          filledRects = reinspected.filledRects;
+        }
+
+        // Expand vector chart/diagram regions to cleanly include attached axis ticks, values & labels
+        const detectedGraphics = expandChartRegionsWithLabels(
+          rawDetectedGraphics,
+          native.tokens,
+          native.pageWidth,
+          native.pageHeight
+        );
         const complexTableCount = tableEvaluations.filter((te) => !te.reliable).length;
 
         // Step 3: Build real metrics & run automatic confidence classifier
@@ -436,6 +466,8 @@ export async function convertPdfToWordClientSide(
                   type: "table",
                   y0: region.y0,
                   rows: te.rows,
+                  cellRuns: te.cellRuns,
+                  cellShading: te.cellShading,
                   hasHeader: te.hasHeader,
                   colAlignments: te.colAlignments,
                   colWidthsRatio: te.colWidthsRatio,
@@ -570,6 +602,7 @@ export async function convertPdfToWordClientSide(
               hLineCount: 0,
               vLineCount: 0,
               rectCount: 0,
+              coloredChartCount: 0,
               textNearImageCount: 0,
               textNearImageRatio: 0,
               textInsideImageCount: 0,
@@ -740,6 +773,7 @@ export async function convertPdfToWordClientSide(
                 hLineCount: rasterGrid.hLines.length,
                 vLineCount: rasterGrid.vLines.length,
                 rectCount: 0,
+                coloredChartCount: 0,
                 textNearImageCount: 0,
                 textNearImageRatio: 0,
                 textInsideImageCount: 0,
@@ -794,6 +828,7 @@ export async function convertPdfToWordClientSide(
                 hLineCount: rasterGrid.hLines.length,
                 vLineCount: rasterGrid.vLines.length,
                 rectCount: 0,
+                coloredChartCount: 0,
                 textNearImageCount: 0,
                 textNearImageRatio: 0,
                 textInsideImageCount: 0,

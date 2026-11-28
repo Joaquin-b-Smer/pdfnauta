@@ -4,12 +4,19 @@ import type { PDFPageProxy } from "pdfjs-dist";
 import { getPdfJs } from "@/lib/pdf-client";
 import type {
   HorizontalSegment,
-  PdfToken,
   VectorGridRegion,
   VerticalSegment,
 } from "@/lib/pdf-to-excel/types";
-import { healNarrowColumnWrappedText } from "@/lib/pdf-to-word/text-layout";
-import type { CellAlignment } from "@/lib/pdf-to-word/types";
+import {
+  coalesceStyledRuns,
+  healNarrowColumnWrappedText,
+} from "@/lib/pdf-to-word/text-layout";
+import type {
+  CellAlignment,
+  FilledColorRect,
+  StyledPdfToken,
+  StyledTextRun,
+} from "@/lib/pdf-to-word/types";
 
 type Mat6 = [number, number, number, number, number, number];
 
@@ -169,6 +176,17 @@ export async function detectWordVectorGrids(page: PDFPageProxy): Promise<{
         let currY = 0;
         let startX = 0;
         let startY = 0;
+        const polySegs: Array<[number, number, number, number]> = [];
+        let pMinX = Infinity;
+        let pMaxX = -Infinity;
+        let pMinY = Infinity;
+        let pMaxY = -Infinity;
+        const trackPt = (tx: number, ty: number) => {
+          if (tx < pMinX) pMinX = tx;
+          if (tx > pMaxX) pMaxX = tx;
+          if (ty < pMinY) pMinY = ty;
+          if (ty > pMaxY) pMaxY = ty;
+        };
 
         for (let s = 0; s < subOps.length; s++) {
           const op = subOps[s];
@@ -177,12 +195,16 @@ export async function detectWordVectorGrids(page: PDFPageProxy): Promise<{
             currY = coords[cIdx++];
             startX = currX;
             startY = currY;
+            const [ax, ay] = applyPoint(ctm, currX, currY);
+            trackPt(ax, ay);
           } else if (op === OPS.lineTo) {
             const nx = coords[cIdx++];
             const ny = coords[cIdx++];
             const [ax, ay] = applyPoint(ctm, currX, currY);
             const [bx, by] = applyPoint(ctm, nx, ny);
-            addLineSegment(ax, ay, bx, by);
+            trackPt(ax, ay);
+            trackPt(bx, by);
+            polySegs.push([ax, ay, bx, by]);
             currX = nx;
             currY = ny;
           } else if (op === OPS.curveTo) {
@@ -196,7 +218,7 @@ export async function detectWordVectorGrids(page: PDFPageProxy): Promise<{
           } else if (op === OPS.closePath) {
             const [ax, ay] = applyPoint(ctm, currX, currY);
             const [bx, by] = applyPoint(ctm, startX, startY);
-            addLineSegment(ax, ay, bx, by);
+            polySegs.push([ax, ay, bx, by]);
             currX = startX;
             currY = startY;
           } else if (op === OPS.rectangle) {
@@ -226,6 +248,24 @@ export async function detectWordVectorGrids(page: PDFPageProxy): Promise<{
               addLineSegment(x4, y4, x1, y1);
             }
           }
+        }
+
+        if (polySegs.length > 0 && Number.isFinite(pMinX)) {
+          const polyW = pMaxX - pMinX;
+          const polyH = pMaxY - pMinY;
+          if (isStroked) {
+            for (const [ax, ay, bx, by] of polySegs) {
+              addLineSegment(ax, ay, bx, by);
+            }
+          } else if (polyH <= 3.5 && polyW >= 12) {
+            // Thin filled horizontal rule drawn with moveTo/lineTo
+            addLineSegment(pMinX, (pMinY + pMaxY) / 2, pMaxX, (pMinY + pMaxY) / 2);
+          } else if (polyW <= 3.5 && polyH >= 10) {
+            // Thin filled vertical rule drawn with moveTo/lineTo
+            addLineSegment((pMinX + pMaxX) / 2, pMinY, (pMinX + pMaxX) / 2, pMaxY);
+          }
+          // Thick non-stroked filled polygons (e.g. bar chart bars or table cell shading)
+          // are NEVER treated as table grid lines!
         }
       }
     }
@@ -393,29 +433,64 @@ export async function detectWordVectorGrids(page: PDFPageProxy): Promise<{
   return { hSegments, vSegments, gridRegions: mergedRegions };
 }
 
+function findCellFillHex(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  filledRects: FilledColorRect[]
+): string | undefined {
+  if (filledRects.length === 0) return undefined;
+  const cellArea = Math.max(1, (x1 - x0) * (y1 - y0));
+  let matchedHex: string | undefined;
+
+  for (const fr of filledRects) {
+    const ix = Math.max(0, Math.min(x1, fr.x1) - Math.max(x0, fr.x0));
+    const iy = Math.max(0, Math.min(y1, fr.y1) - Math.max(y0, fr.y0));
+    const cover = (ix * iy) / cellArea;
+    if (cover >= 0.4) {
+      // Skip near-black fills that might be thick borders rather than cell backgrounds
+      const r = parseInt(fr.fillHex.slice(0, 2), 16);
+      const g = parseInt(fr.fillHex.slice(2, 4), 16);
+      const b = parseInt(fr.fillHex.slice(4, 6), 16);
+      if (r < 24 && g < 24 && b < 24 && (fr.x1 - fr.x0 < 8 || fr.y1 - fr.y0 < 8)) {
+        continue;
+      }
+      matchedHex = fr.fillHex;
+    }
+  }
+
+  return matchedHex;
+}
+
 /**
  * Extracts a clean, exact cell-by-cell table directly from a VectorGridRegion's X/Y bounds:
  * - Maps every token strictly by (cx, cy) into its grid cell.
- * - Joins multi-line cell text cleanly with spaces and heals narrow-column wrapped words
- *   (e.g. "SITU ACIÓ N DE REVI STA" -> "SITUACIÓN DE REVISTA", "MIERCOL ES" -> "MIÉRCOLES").
- * - Drops phantom empty gap rows (e.g. between a repeated header box and body rows).
+ * - Preserves exact per-cell bold/italic runs AND detects cell background shading (<w:shd>).
+ * - Joins multi-line cell text cleanly with spaces and heals narrow-column wrapped words.
+ * - Drops phantom empty gap rows.
  * - Preserves ALL grid columns with exact proportional column widths from `colBounds`.
  */
 export function extractStructuredTableFromWordGrid(
   region: VectorGridRegion,
-  tokens: PdfToken[]
+  tokens: StyledPdfToken[],
+  filledRects: FilledColorRect[] = []
 ): {
   rows: string[][];
+  cellRuns: StyledTextRun[][][];
+  cellShading: (string | undefined)[][];
   colWidthsRatio: number[];
   colAlignments: CellAlignment[];
   hasHeader: boolean;
-  consumedTokens: PdfToken[];
+  consumedTokens: StyledPdfToken[];
 } {
   const numCols = Math.max(0, region.colBounds.length - 1);
   const numRows = Math.max(0, region.rowBounds.length - 1);
   if (numCols < 2 || numRows < 1) {
     return {
       rows: [],
+      cellRuns: [],
+      cellShading: [],
       colWidthsRatio: [],
       colAlignments: [],
       hasHeader: false,
@@ -423,10 +498,10 @@ export function extractStructuredTableFromWordGrid(
     };
   }
 
-  const gridTokens: PdfToken[][][] = Array.from({ length: numRows }, () =>
+  const gridTokens: StyledPdfToken[][][] = Array.from({ length: numRows }, () =>
     Array.from({ length: numCols }, () => [])
   );
-  const consumedTokens: PdfToken[] = [];
+  const consumedTokens: StyledPdfToken[] = [];
 
   for (const tok of tokens) {
     const cx = (tok.x0 + tok.x1) / 2;
@@ -441,7 +516,6 @@ export function extractStructuredTableFromWordGrid(
       continue;
     }
 
-    // Find column index by X bounds (clamp tiny border overshoots)
     let cIdx = -1;
     for (let c = 0; c < numCols; c++) {
       if (cx >= region.colBounds[c] - 2 && cx <= region.colBounds[c + 1] + 2) {
@@ -453,7 +527,6 @@ export function extractStructuredTableFromWordGrid(
       cIdx = cx < region.colBounds[0] ? 0 : numCols - 1;
     }
 
-    // Find row index by Y bounds
     let rIdx = -1;
     for (let r = 0; r < numRows; r++) {
       if (cy >= region.rowBounds[r] - 2 && cy <= region.rowBounds[r + 1] + 2) {
@@ -470,21 +543,32 @@ export function extractStructuredTableFromWordGrid(
   }
 
   const assembledRows: string[][] = [];
+  const assembledCellRuns: StyledTextRun[][][] = [];
+  const assembledCellShading: (string | undefined)[][] = [];
   const rowBoldRatios: number[] = [];
 
   for (let r = 0; r < numRows; r++) {
     const rowCells: string[] = [];
+    const rowRuns: StyledTextRun[][] = [];
+    const rowShading: (string | undefined)[] = [];
     let boldChars = 0;
     let totalChars = 0;
 
+    const ry0 = region.rowBounds[r];
+    const ry1 = region.rowBounds[r + 1];
+
     for (let c = 0; c < numCols; c++) {
+      const cx0 = region.colBounds[c];
+      const cx1 = region.colBounds[c + 1];
+      rowShading.push(findCellFillHex(cx0, ry0, cx1, ry1, filledRects));
+
       const cellToks = gridTokens[r][c];
       if (cellToks.length === 0) {
         rowCells.push("");
+        rowRuns.push([]);
         continue;
       }
 
-      // Group cell tokens into visual lines sorted top-to-bottom, left-to-right
       const sorted = [...cellToks].sort((a, b) => {
         const ya = (a.y0 + a.y1) / 2;
         const yb = (b.y0 + b.y1) / 2;
@@ -495,13 +579,26 @@ export function extractStructuredTableFromWordGrid(
       });
 
       let text = "";
-      let prevTok: PdfToken | null = null;
+      let prevTok: StyledPdfToken | null = null;
+      const rawRuns: StyledTextRun[] = [];
+      let cellBoldChars = 0;
+      let cellItalicChars = 0;
+      let cellTotalChars = 0;
+
       for (const t of sorted) {
         const s = t.text.trim();
         if (!s) continue;
         totalChars += s.length;
-        if (t.isBold) boldChars += s.length;
+        cellTotalChars += s.length;
+        if (t.isBold) {
+          boldChars += s.length;
+          cellBoldChars += s.length;
+        }
+        if (t.isItalic) {
+          cellItalicChars += s.length;
+        }
 
+        let sep = "";
         if (!prevTok) {
           text = s;
         } else {
@@ -514,29 +611,61 @@ export function extractStructuredTableFromWordGrid(
             sameLine &&
             (gap < Math.max(1.2, minFs * 0.2) ||
               (gap <= 2.5 && (/^[.,;:!?)/]/.test(s) || /\/$/.test(text))));
-          text += isTightKerningContinuation ? s : ` ${s}`;
+          sep = isTightKerningContinuation ? "" : " ";
+          text += sep + s;
         }
+
+        rawRuns.push({
+          text: `${sep}${s}`,
+          bold: Boolean(t.isBold),
+          italic: Boolean(t.isItalic),
+        });
         prevTok = t;
       }
 
-      rowCells.push(healNarrowColumnWrappedText(text));
+      const healed = healNarrowColumnWrappedText(text);
+      rowCells.push(healed);
+
+      const coalesced = coalesceStyledRuns(rawRuns);
+      // If entire cell shares uniform style, use healed text directly so narrow-column word healing applies to runs too!
+      if (coalesced.length <= 1) {
+        rowRuns.push([
+          {
+            text: healed,
+            bold: cellTotalChars > 0 && cellBoldChars / cellTotalChars >= 0.6,
+            italic: cellTotalChars > 0 && cellItalicChars / cellTotalChars >= 0.6,
+          },
+        ]);
+      } else {
+        rowRuns.push(
+          coalesced.map((run, idx) => {
+            const leadSpace = idx > 0 && /^\s/.test(run.text) ? " " : "";
+            const trailSpace =
+              idx < coalesced.length - 1 && /\s$/.test(run.text) ? " " : "";
+            const core = healNarrowColumnWrappedText(run.text);
+            return {
+              ...run,
+              text: `${leadSpace}${core}${trailSpace}`,
+            };
+          })
+        );
+      }
     }
 
-    // Skip phantom empty rows (e.g. header-to-body gap band or blank spacer row)
     if (rowCells.some((cell) => cell.length > 0)) {
       assembledRows.push(rowCells);
+      assembledCellRuns.push(rowRuns);
+      assembledCellShading.push(rowShading);
       rowBoldRatios.push(totalChars > 0 ? boldChars / totalChars : 0);
     }
   }
 
-  // Exact proportional column widths from PDF vertical dividers
   const rawWidths = Array.from({ length: numCols }, (_, c) =>
     Math.max(14, region.colBounds[c + 1] - region.colBounds[c])
   );
   const totalWidth = rawWidths.reduce((a, b) => a + b, 0) || 1;
   const colWidthsRatio = rawWidths.map((w) => w / totalWidth);
 
-  // Infer per-column alignment (center/right for short numeric/code columns, left for text)
   const colAlignments: CellAlignment[] = [];
   for (let c = 0; c < numCols; c++) {
     const dataCells = assembledRows
@@ -553,7 +682,6 @@ export function extractStructuredTableFromWordGrid(
     colAlignments.push(shortCodeOrNum / dataCells.length >= 0.7 ? "center" : "left");
   }
 
-  // Detect header row: bold first row, or ALL-CAPS header style, or standalone 1-row header grid
   let hasHeader = false;
   if (assembledRows.length === 1) {
     hasHeader = true;
@@ -564,12 +692,15 @@ export function extractStructuredTableFromWordGrid(
         ? r0NonEmpty.filter((c) => c === c.toUpperCase() && /[A-ZÁÉÍÓÚÑ]/.test(c)).length /
           r0NonEmpty.length
         : 0;
+    const r0Shaded = assembledCellShading[0]?.some(Boolean) ?? false;
     const r0NoSlashIds = !assembledRows[0].some((c) => /\d{4,}\/\d{2}/.test(c));
-    hasHeader = (rowBoldRatios[0] >= 0.5 || r0UpperRatio >= 0.55) && r0NoSlashIds;
+    hasHeader = (rowBoldRatios[0] >= 0.5 || r0UpperRatio >= 0.55 || r0Shaded) && r0NoSlashIds;
   }
 
   return {
     rows: assembledRows,
+    cellRuns: assembledCellRuns,
+    cellShading: assembledCellShading,
     colWidthsRatio,
     colAlignments,
     hasHeader,

@@ -2,11 +2,13 @@
 
 import type { PDFPageProxy } from "pdfjs-dist";
 import { isGarbledText } from "@/lib/pdf-to-excel/deduplicator";
-import type { PdfToken } from "@/lib/pdf-to-excel/types";
 import type {
   CellAlignment,
+  ListKind,
   NativePageExtraction,
   StructuredBlock,
+  StyledPdfToken,
+  StyledTextRun,
 } from "@/lib/pdf-to-word/types";
 
 interface LineCell {
@@ -23,11 +25,79 @@ interface VisualLine {
   x1: number;
   fontSize: number;
   isBold: boolean;
+  isItalic: boolean;
   cells: LineCell[];
+  runs: StyledTextRun[];
   fullText: string;
 }
 
+const BULLET_MARKER_REGEX = /^([•●▪◦‣–—\-*])\s+(.+)$/;
+const ORDERED_LIST_REGEX = /^(\d+[.)]|[a-zA-Z][.)])\s+(.+)$/;
+const NUMBERED_HEADING_REGEX = /^(\d+(?:\.\d+)*\.|[A-Z]\.)\s+(.+)$/;
 const LIST_MARKER_REGEX = /^([•●▪◦‣–—\-*]|\d+[.)]|[a-zA-Z][.)])\s+(.+)$/;
+
+const BOLD_FONT_REGEX =
+  /(bold|black|heavy|semi\s*bold|demi\s*bold|extrabold|ultrabold|[-_,\s](?:bd|700|800|900)\b)/i;
+const ITALIC_FONT_REGEX = /(italic|oblique|slanted|[-_,\s]it\b)/i;
+
+/** Merges consecutive runs that share identical (bold, italic) styling. */
+export function coalesceStyledRuns(runs: StyledTextRun[]): StyledTextRun[] {
+  const out: StyledTextRun[] = [];
+  for (const r of runs) {
+    if (!r.text) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.bold === r.bold && prev.italic === r.italic) {
+      prev.text += r.text;
+    } else {
+      out.push({ ...r });
+    }
+  }
+  return out;
+}
+
+/** Strips a leading marker prefix (e.g. "• " or "1. ") from styled runs while preserving bold/italic. */
+function stripPrefixFromRuns(runs: StyledTextRun[], prefixLen: number): StyledTextRun[] {
+  let remaining = prefixLen;
+  const out: StyledTextRun[] = [];
+  for (const r of runs) {
+    if (remaining <= 0) {
+      out.push({ ...r });
+      continue;
+    }
+    if (r.text.length <= remaining) {
+      remaining -= r.text.length;
+      continue;
+    }
+    out.push({
+      text: r.text.slice(remaining),
+      bold: r.bold,
+      italic: r.italic,
+    });
+    remaining = 0;
+  }
+  if (out.length > 0) {
+    out[0].text = out[0].text.replace(/^\s+/, "");
+  }
+  return coalesceStyledRuns(out.filter((r) => r.text.length > 0));
+}
+
+function appendLineRuns(
+  target: StyledTextRun[],
+  nextRuns: StyledTextRun[],
+  dehyphenate: boolean
+): StyledTextRun[] {
+  if (nextRuns.length === 0) return target;
+  const copy = target.map((r) => ({ ...r }));
+  if (copy.length === 0) return coalesceStyledRuns(nextRuns);
+
+  const last = copy[copy.length - 1];
+  if (dehyphenate && last.text.endsWith("-") && !last.text.endsWith(" -")) {
+    last.text = last.text.slice(0, -1);
+  } else if (!last.text.endsWith(" ")) {
+    last.text += " ";
+  }
+  return coalesceStyledRuns([...copy, ...nextRuns]);
+}
 
 function median(values: number[]): number {
   if (values.length === 0) return 10;
@@ -54,18 +124,79 @@ function cleanJoinedText(raw: string): string {
     .trim();
 }
 
+interface PdfJsFontLike {
+  name?: string;
+  bold?: boolean;
+  black?: boolean;
+  italic?: boolean;
+}
+
+function resolveFontStyleFromPage(
+  page: PDFPageProxy,
+  fontId: string,
+  stylesMap: Record<string, { fontFamily?: string }> | undefined
+): { isBold: boolean; isItalic: boolean } {
+  let resolvedName = fontId;
+  let objBold = false;
+  let objItalic = false;
+
+  try {
+    const commonObjs = (
+      page as unknown as {
+        commonObjs?: { has: (id: string) => boolean; get: (id: string) => PdfJsFontLike };
+      }
+    ).commonObjs;
+    if (commonObjs && commonObjs.has(fontId)) {
+      const fObj = commonObjs.get(fontId);
+      if (fObj) {
+        if (typeof fObj.name === "string" && fObj.name) {
+          resolvedName = `${resolvedName} ${fObj.name}`;
+        }
+        if (fObj.bold || fObj.black) objBold = true;
+        if (fObj.italic) objItalic = true;
+      }
+    }
+  } catch {
+    // Non-fatal: fall back to stylesMap + fontId
+  }
+
+  const fam = stylesMap?.[fontId]?.fontFamily;
+  if (typeof fam === "string" && fam) {
+    resolvedName = `${resolvedName} ${fam}`;
+  }
+
+  return {
+    isBold: objBold || BOLD_FONT_REGEX.test(resolvedName),
+    isItalic: objItalic || ITALIC_FONT_REGEX.test(resolvedName),
+  };
+}
+
 /**
- * Extracts digital PDF text tokens with exact coordinates while:
- * 1. Filtering garbled non-Unicode glyph noise.
- * 2. Deduplicating faux-bold overstrike spans printed twice at the same (x, y).
- * 3. Counting rotated text items for the complexity classifier.
+ * Extracts digital PDF text tokens with exact coordinates and REAL font styles (bold/italic):
+ * 1. Resolves actual PDF.js FontFaceObject metadata (`commonObjs`) so opaque font IDs like
+ *    "g_d0_f2" accurately report Bold / SemiBold / Black / Italic / Oblique per run.
+ * 2. Filters garbled non-Unicode glyph noise.
+ * 3. Deduplicates faux-bold overstrike spans printed twice at the same (x, y).
+ * 4. Counts rotated text items for the complexity classifier.
  */
 export async function extractNativeTokensFromPage(
   page: PDFPageProxy
 ): Promise<NativePageExtraction> {
   const viewport = page.getViewport({ scale: 1 });
+  // Ensure operator list has populated page.commonObjs with actual PDF font descriptors
+  try {
+    await page.getOperatorList();
+  } catch {
+    // Continue with textContent styles fallback
+  }
+
   const textContent = await page.getTextContent();
-  const rawTokens: PdfToken[] = [];
+  const stylesMap = (
+    textContent as unknown as { styles?: Record<string, { fontFamily?: string }> }
+  ).styles;
+  const fontStyleCache = new Map<string, { isBold: boolean; isItalic: boolean }>();
+
+  const rawTokens: StyledPdfToken[] = [];
   let rotatedTextCount = 0;
 
   for (const raw of textContent.items) {
@@ -97,10 +228,13 @@ export async function extractNativeTokensFromPage(
       typeof raw.width === "number" && raw.width > 0
         ? raw.width
         : str.length * fontSize * 0.5;
-    const isBold =
-      "fontName" in raw && typeof raw.fontName === "string"
-        ? /(bold|black|heavy|semi|demi)/i.test(raw.fontName)
-        : false;
+
+    const fontId = "fontName" in raw && typeof raw.fontName === "string" ? raw.fontName : "";
+    let style = fontStyleCache.get(fontId);
+    if (!style) {
+      style = resolveFontStyleFromPage(page, fontId, stylesMap);
+      fontStyleCache.set(fontId, style);
+    }
 
     const y1 = viewport.height - yBaseline;
     const y0 = y1 - fontSize;
@@ -114,7 +248,8 @@ export async function extractNativeTokensFromPage(
         x1: x + totalW,
         y1,
         fontSize,
-        isBold,
+        isBold: style.isBold,
+        isItalic: style.isItalic,
         source: "digital",
       });
     } else {
@@ -132,7 +267,8 @@ export async function extractNativeTokensFromPage(
             x1: px1,
             y1,
             fontSize,
-            isBold,
+            isBold: style.isBold,
+            isItalic: style.isItalic,
             source: "digital",
           });
         }
@@ -142,7 +278,7 @@ export async function extractNativeTokensFromPage(
   }
 
   // Deduplicate exact overstrike faux-bold spans (same text at nearly identical x, y)
-  const tokens: PdfToken[] = [];
+  const tokens: StyledPdfToken[] = [];
   let duplicateOverstrikeCount = 0;
   for (const tok of rawTokens) {
     const dup = tokens.find(
@@ -178,9 +314,9 @@ export async function extractNativeTokensFromPage(
  * Filters out isolated standalone page numbers tucked into the very top/bottom page margin.
  */
 function filterStandalonePageNumbers(
-  tokens: PdfToken[],
+  tokens: StyledPdfToken[],
   pageHeight: number
-): PdfToken[] {
+): StyledPdfToken[] {
   if (tokens.length < 4) return tokens;
   return tokens.filter((t) => {
     const trimmed = t.text.trim();
@@ -192,7 +328,7 @@ function filterStandalonePageNumbers(
   });
 }
 
-function buildVisualLines(tokens: PdfToken[], pageWidth: number): VisualLine[] {
+function buildVisualLines(tokens: StyledPdfToken[], pageWidth: number): VisualLine[] {
   if (tokens.length === 0) return [];
 
   const medFont = median(tokens.map((t) => t.fontSize).filter((s) => s > 0));
@@ -203,7 +339,7 @@ function buildVisualLines(tokens: PdfToken[], pageWidth: number): VisualLine[] {
     return a.x0 - b.x0;
   });
 
-  const rawLines: { yCenter: number; tolerance: number; items: PdfToken[] }[] = [];
+  const rawLines: { yCenter: number; tolerance: number; items: StyledPdfToken[] }[] = [];
   for (const tok of sorted) {
     const yc = (tok.y0 + tok.y1) / 2;
     const tol = Math.max(3.5, Math.min(tok.fontSize, medFont) * 0.5);
@@ -241,19 +377,44 @@ function buildVisualLines(tokens: PdfToken[], pageWidth: number): VisualLine[] {
     }
     const lineFont = median(items.map((i) => i.fontSize).filter((s) => s > 0));
     const avgCharW = totalChars > 0 ? totalW / totalChars : lineFont * 0.5;
-    // Higher column gap threshold prevents normal justified text or bullet markers from splitting into columns
     const colGapThreshold = Math.max(18, avgCharW * 3.1, pageWidth * 0.04);
     const spaceGapThreshold = Math.max(1.2, avgCharW * 0.25);
 
     const cells: LineCell[] = [];
+    const lineRuns: StyledTextRun[] = [];
     let currText = "";
     let currX0 = items[0].x0;
     let currX1 = items[0].x1;
+    let prevTokenX1 = -Infinity;
+    let prevTokenText = "";
 
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       const cleaned = it.text.trim();
       if (!cleaned) continue;
+
+      if (lineRuns.length === 0) {
+        lineRuns.push({
+          text: cleanJoinedText(cleaned),
+          bold: Boolean(it.isBold),
+          italic: Boolean(it.isItalic),
+        });
+      } else {
+        const gapFromPrev = it.x0 - prevTokenX1;
+        const prevWasMarker = /^([•●▪◦‣–—\-*]|\d+[.)]|[a-zA-Z][.)])$/.test(prevTokenText);
+        const needsSpace =
+          prevWasMarker ||
+          (gapFromPrev >= spaceGapThreshold &&
+            !/^[.,;:!?)/]/.test(cleaned) &&
+            !/\/$/.test(prevTokenText));
+        lineRuns.push({
+          text: `${needsSpace ? " " : ""}${cleanJoinedText(cleaned)}`,
+          bold: Boolean(it.isBold),
+          italic: Boolean(it.isItalic),
+        });
+      }
+      prevTokenX1 = Math.max(prevTokenX1, it.x1);
+      prevTokenText = cleaned;
 
       if (currText.length === 0) {
         currText = cleaned;
@@ -301,7 +462,11 @@ function buildVisualLines(tokens: PdfToken[], pageWidth: number): VisualLine[] {
     const boldChars = items
       .filter((i) => i.isBold)
       .reduce((acc, i) => acc + i.text.trim().length, 0);
+    const italicChars = items
+      .filter((i) => i.isItalic)
+      .reduce((acc, i) => acc + i.text.trim().length, 0);
     const isBold = totalChars > 0 && boldChars / totalChars >= 0.65;
+    const isItalic = totalChars > 0 && italicChars / totalChars >= 0.65;
 
     visualLines.push({
       y0,
@@ -311,7 +476,9 @@ function buildVisualLines(tokens: PdfToken[], pageWidth: number): VisualLine[] {
       x1,
       fontSize: lineFont,
       isBold,
+      isItalic,
       cells,
+      runs: coalesceStyledRuns(lineRuns),
       fullText: cleanJoinedText(cells.map((c) => c.text).join(" ")),
     });
   }
@@ -694,7 +861,7 @@ function tryAlignBorderlessTable(
  * and strictly-validated borderless tables from PDF tokens.
  */
 export function reconstructTextBlocks(
-  tokens: PdfToken[],
+  tokens: StyledPdfToken[],
   pageWidth: number,
   pageHeight: number,
   options?: { allowBorderlessTables?: boolean }
@@ -707,6 +874,37 @@ export function reconstructTextBlocks(
   const medFont = median(lines.map((l) => l.fontSize));
   const bodyLeftX = Math.min(...lines.map((l) => l.x0));
   const blocks: StructuredBlock[] = [];
+
+  const classifyHeadingLevel = (line: VisualLine): 1 | 2 | 3 | null => {
+    const t = line.fullText.trim();
+    if (!t || BULLET_MARKER_REGEX.test(t)) return null;
+
+    const isUpperTitle =
+      t.length >= 3 &&
+      t.length <= 75 &&
+      t === t.toUpperCase() &&
+      /[A-ZÁÉÍÓÚÑ]/.test(t);
+    const isNumberedHeading =
+      NUMBERED_HEADING_REGEX.test(t) &&
+      t.length <= 95 &&
+      (line.fontSize >= medFont + 1.5 || (line.isBold && !t.endsWith(".")));
+
+    if (line.fontSize >= medFont * 1.42 || line.fontSize >= medFont + 4.5) {
+      return 1;
+    }
+    if (
+      line.fontSize >= medFont + 1.5 ||
+      line.fontSize >= medFont * 1.18 ||
+      isNumberedHeading ||
+      (isUpperTitle && !t.endsWith("."))
+    ) {
+      return 2;
+    }
+    if (line.isBold && t.length <= 85 && (!t.endsWith(".") || t.endsWith(":"))) {
+      return 3;
+    }
+    return null;
+  };
 
   let i = 0;
   while (i < lines.length) {
@@ -752,11 +950,13 @@ export function reconstructTextBlocks(
       continue;
     }
 
-    // 2. List & bullet items WITH multi-line continuation merging!
-    const listMatch = text.match(LIST_MARKER_REGEX);
-    if (listMatch) {
-      const marker = listMatch[1];
-      let itemText = listMatch[2].trim();
+    // 2. Bullet list items (native Word <w:numPr>, stripping literal bullet prefix, preserving exact runs!)
+    const bulletMatch = text.match(BULLET_MARKER_REGEX);
+    if (bulletMatch) {
+      const marker = bulletMatch[1];
+      let itemText = bulletMatch[2].trim();
+      const prefixLen = text.length - itemText.length;
+      let itemRuns = stripPrefixFromRuns(line.runs, prefixLen);
       const indentLevel = line.x0 > bodyLeftX + 12 ? 1 : 0;
 
       let k = i + 1;
@@ -766,18 +966,16 @@ export function reconstructTextBlocks(
         const nextText = next.fullText.trim();
         if (!nextText) break;
         if (LIST_MARKER_REGEX.test(nextText)) break;
-        if (next.fontSize >= medFont * 1.2) break;
+        if (classifyHeadingLevel(next) !== null) break;
+        if (Math.abs(next.fontSize - line.fontSize) >= 1.5) break;
         if (allowBorderlessTables && next.cells.length >= 2) break;
 
         const vertGap = next.y0 - prev.y1;
-        // Normal intra-item wrapped line spacing is <= ~1.05 * medFont
         if (vertGap > medFont * 1.05) break;
 
-        if (itemText.endsWith("-") && !itemText.endsWith(" -")) {
-          itemText = itemText.slice(0, -1) + nextText;
-        } else {
-          itemText = `${itemText} ${nextText}`;
-        }
+        const dehyphenate = itemText.endsWith("-") && !itemText.endsWith(" -");
+        itemText = dehyphenate ? itemText.slice(0, -1) + nextText : `${itemText} ${nextText}`;
+        itemRuns = appendLineRuns(itemRuns, next.runs, dehyphenate);
         k++;
       }
 
@@ -785,29 +983,21 @@ export function reconstructTextBlocks(
         type: "list",
         y0: line.y0,
         marker,
+        listKind: "bullet",
         text: cleanJoinedText(itemText),
+        runs: itemRuns,
         indentLevel,
       });
       i = k;
       continue;
     }
 
-    // 3. Headings (merging consecutive wrapped heading lines at same size/level!)
-    const isUpperTitle =
-      text.length >= 3 &&
-      text.length <= 75 &&
-      text === text.toUpperCase() &&
-      /[A-ZÁÉÍÓÚÑ]/.test(text);
-
-    const isLevel1 = line.fontSize >= medFont * 1.38;
-    const isLevel2 =
-      !isLevel1 &&
-      (line.fontSize >= medFont * 1.18 || (line.isBold && text.length <= 85) || isUpperTitle) &&
-      !text.endsWith(".");
-
-    if (isLevel1 || isLevel2) {
-      const level: 1 | 2 = isLevel1 ? 1 : 2;
+    // 3. Headings (H1 / H2 / H3) — evaluated BEFORE ordered lists so "1. Resumen Ejecutivo"
+    // in 14pt bold becomes Heading 2 and NEVER merges with the following 11pt body paragraph!
+    const headingLevel = classifyHeadingLevel(line);
+    if (headingLevel !== null) {
       let headingText = text;
+      let headingRuns = line.runs.map((r) => ({ ...r }));
       let k = i + 1;
 
       while (k < lines.length) {
@@ -815,28 +1005,77 @@ export function reconstructTextBlocks(
         const prev = lines[k - 1];
         const nextText = next.fullText.trim();
         if (!nextText || LIST_MARKER_REGEX.test(nextText)) break;
-
-        const sameFontSize = Math.abs(next.fontSize - line.fontSize) <= 1.2;
+        // Never merge after a colon lead-in like "Puntos destacados:"
+        if (prev.fullText.trim().endsWith(":")) break;
+        // Strict break on size or weight change (never swallow body paragraph!)
+        if (Math.abs(next.fontSize - line.fontSize) >= 1.5) break;
+        if (next.isBold !== line.isBold) break;
         const vertGap = next.y0 - prev.y1;
-        if (!sameFontSize || vertGap > line.fontSize * 0.85) break;
+        if (vertGap > line.fontSize * 0.85) break;
 
         headingText = `${headingText} ${nextText}`;
+        headingRuns = appendLineRuns(headingRuns, next.runs, false);
         k++;
       }
 
       blocks.push({
         type: "heading",
         y0: line.y0,
-        level,
+        level: headingLevel,
         text: cleanJoinedText(headingText),
+        runs: headingRuns,
         alignment: inferLineAlignment(line, pageWidth, bodyLeftX),
       });
       i = k;
       continue;
     }
 
-    // 4. Paragraphs (merging wrapped body lines cleanly)
+    // 4. Ordered / lettered list items (native Word <w:numPr>, stripping literal "1." / "a)" prefix!)
+    const orderedMatch = text.match(ORDERED_LIST_REGEX);
+    if (orderedMatch) {
+      const marker = orderedMatch[1];
+      const listKind: ListKind = /^\d/.test(marker) ? "decimal" : "lowerLetter";
+      let itemText = orderedMatch[2].trim();
+      const prefixLen = text.length - itemText.length;
+      let itemRuns = stripPrefixFromRuns(line.runs, prefixLen);
+      const indentLevel = line.x0 > bodyLeftX + 12 ? 1 : 0;
+
+      let k = i + 1;
+      while (k < lines.length) {
+        const next = lines[k];
+        const prev = lines[k - 1];
+        const nextText = next.fullText.trim();
+        if (!nextText) break;
+        if (LIST_MARKER_REGEX.test(nextText)) break;
+        if (classifyHeadingLevel(next) !== null) break;
+        if (Math.abs(next.fontSize - line.fontSize) >= 1.5) break;
+        if (allowBorderlessTables && next.cells.length >= 2) break;
+
+        const vertGap = next.y0 - prev.y1;
+        if (vertGap > medFont * 1.05) break;
+
+        const dehyphenate = itemText.endsWith("-") && !itemText.endsWith(" -");
+        itemText = dehyphenate ? itemText.slice(0, -1) + nextText : `${itemText} ${nextText}`;
+        itemRuns = appendLineRuns(itemRuns, next.runs, dehyphenate);
+        k++;
+      }
+
+      blocks.push({
+        type: "list",
+        y0: line.y0,
+        marker,
+        listKind,
+        text: cleanJoinedText(itemText),
+        runs: itemRuns,
+        indentLevel,
+      });
+      i = k;
+      continue;
+    }
+
+    // 5. Paragraphs (strictly breaking on size changes >= 1.5pt, weight changes, headings, lists, or colons)
     let paraText = text;
+    let paraRuns = line.runs.map((r) => ({ ...r }));
     let k = i + 1;
     const paraAlignment = inferLineAlignment(line, pageWidth, bodyLeftX);
 
@@ -846,20 +1085,20 @@ export function reconstructTextBlocks(
       const nextText = next.fullText.trim();
       if (!nextText) break;
       if (allowBorderlessTables && next.cells.length >= 2) break;
-      if (next.fontSize >= medFont * 1.18) break;
       if (LIST_MARKER_REGEX.test(nextText)) break;
+      if (classifyHeadingLevel(next) !== null) break;
+      if (Math.abs(next.fontSize - prev.fontSize) >= 1.5) break;
+      if (prev.isBold !== next.isBold && prev.fullText.length <= 95) break;
+      if (prev.fullText.trim().endsWith(":")) break;
 
       const vertGap = next.y0 - prev.y1;
       if (vertGap > medFont * 0.95) break;
-      // Don't merge distinct centered cover lines (like "Manual de Instrucciones" + footer note)
       if (paraAlignment === "center" && vertGap > medFont * 0.65) break;
       if (/[.:!?]$/.test(prev.fullText.trim()) && prev.fullText.length < 52) break;
 
-      if (paraText.endsWith("-") && !paraText.endsWith(" -")) {
-        paraText = paraText.slice(0, -1) + nextText;
-      } else {
-        paraText = `${paraText} ${nextText}`;
-      }
+      const dehyphenate = paraText.endsWith("-") && !paraText.endsWith(" -");
+      paraText = dehyphenate ? paraText.slice(0, -1) + nextText : `${paraText} ${nextText}`;
+      paraRuns = appendLineRuns(paraRuns, next.runs, dehyphenate);
       k++;
     }
 
@@ -867,7 +1106,9 @@ export function reconstructTextBlocks(
       type: "paragraph",
       y0: line.y0,
       text: cleanJoinedText(paraText),
+      runs: paraRuns,
       isBold: line.isBold,
+      isItalic: line.isItalic,
       fontSizePt: line.fontSize,
       alignment: paraAlignment,
     });
@@ -912,7 +1153,7 @@ const VALID_SHORT_WORDS = new Set([
  * broken tables.
  */
 export function reconstructCleanDiagramText(
-  tokens: PdfToken[],
+  tokens: StyledPdfToken[],
   pageWidth: number,
   pageHeight: number
 ): StructuredBlock[] {
@@ -958,7 +1199,7 @@ export function reconstructCleanDiagramText(
     text: string;
   }
 
-  const rowGroups: { yCenter: number; items: PdfToken[] }[] = [];
+  const rowGroups: { yCenter: number; items: StyledPdfToken[] }[] = [];
   for (const tok of sorted) {
     const yc = (tok.y0 + tok.y1) / 2;
     const tol = Math.max(3.5, Math.min(tok.fontSize, medFont) * 0.55);
