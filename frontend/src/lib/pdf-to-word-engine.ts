@@ -226,14 +226,14 @@ export async function convertPdfToWordClientSide(
   file: File,
   options?: {
     mode?: ConversionMode;
-    forceOcr?: boolean;
-    preserveImages?: boolean;
     onProgress?: (progress: ConversionProgress) => void;
   }
 ): Promise<PdfToWordResult> {
   const onProgress = options?.onProgress;
   const mode: ConversionMode = options?.mode ?? "editable";
-  const preserveImages = options?.preserveImages ?? true;
+  // Internal defaults are always active (no confusing UI toggles):
+  // images/diagrams are always preserved and OCR is strictly automatic (<= 20 chars only).
+  const preserveImages = true;
 
   let wakeLock: { release: () => Promise<void> } | null = null;
   try {
@@ -267,6 +267,8 @@ export async function convertPdfToWordClientSide(
   const visualPages: number[] = [];
   const pageDecisions: PageConversionDecision[] = [];
   const pageSections: WordPageSectionData[] = [];
+  // Carries header row across consecutive pages when a multi-page table continues without repeating its header
+  let lastTableHeader: { colCount: number; headerRow: string[] } | null = null;
 
   try {
     for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
@@ -466,15 +468,58 @@ export async function convertPdfToWordClientSide(
             }
 
             if (te.reliable) {
-              const normalized = normalizeTableMatrix(te.table.rows);
+              const normalized = normalizeTableMatrix(te.table.rows, region?.colBounds);
               if (normalized.rows.length > 0 && (normalized.rows[0]?.length ?? 0) >= 2) {
+                const colCount = normalized.rows[0].length;
+                let finalRows = normalized.rows;
+                let finalMerges = te.table.merges;
+                let hasHeader = te.table.hasDetectedHeader;
+
+                const firstRowWords = new Set(
+                  finalRows[0].flatMap((c) => c.toUpperCase().split(/\s+/).filter(Boolean))
+                );
+                const prevHeaderWords = lastTableHeader
+                  ? lastTableHeader.headerRow.flatMap((c) =>
+                      c.toUpperCase().split(/\s+/).filter(Boolean)
+                    )
+                  : [];
+                const sharedHeaderWords = prevHeaderWords.filter((w) =>
+                  firstRowWords.has(w)
+                ).length;
+                const looksLikeRepeatedHeader =
+                  prevHeaderWords.length > 0 &&
+                  sharedHeaderWords / prevHeaderWords.length >= 0.45;
+                const row0HasNumbers = finalRows[0].some((c) => /\d/.test(c));
+                const prevHeaderHasNumbers = lastTableHeader
+                  ? lastTableHeader.headerRow.some((c) => /\d/.test(c))
+                  : false;
+                const isContinuationDataRow =
+                  Boolean(lastTableHeader) &&
+                  lastTableHeader!.colCount === colCount &&
+                  !looksLikeRepeatedHeader &&
+                  (!hasHeader || (row0HasNumbers && !prevHeaderHasNumbers));
+
+                if (isContinuationDataRow && lastTableHeader) {
+                  // Continuation page of a multi-page table without repeated header: prepend previous header!
+                  finalRows = [lastTableHeader.headerRow, ...finalRows];
+                  finalMerges = finalMerges?.map((m) => ({
+                    ...m,
+                    startRow: m.startRow + 1,
+                    endRow: m.endRow + 1,
+                  }));
+                  hasHeader = true;
+                } else if (hasHeader) {
+                  lastTableHeader = { colCount, headerRow: finalRows[0] };
+                }
+
                 pageBlocks.push({
                   type: "table",
                   y0: region?.y0 ?? 0,
-                  rows: normalized.rows,
-                  merges: te.table.merges,
-                  hasHeader: te.table.hasDetectedHeader,
+                  rows: finalRows,
+                  merges: finalMerges,
+                  hasHeader,
                   colAlignments: normalized.colAlignments,
+                  colWidthsRatio: normalized.colWidthsRatio,
                 });
                 tablesDetected++;
               }

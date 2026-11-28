@@ -284,21 +284,52 @@ export function buildPageComplexityMetrics(params: {
 /**
  * Automatic confidence-based page classifier (PDF to Word 2.0).
  *
- * Classifies every digital page into:
+ * Classifies every digital page purely from its own geometric, textual, and vector
+ * features (never by filename or document page count):
+ * - "table"   : Aligned H/V grid with regular text columns and 0/few images -> NEVER rendered
+ *               as an image in Editable mode; always reconstructed as an editable Word table!
+ * - "complex" : Many images or dense vector drawings, scattered labels/callouts, or low
+ *               reconstruction confidence -> preserved as high-res image + clean readable text.
  * - "simple"  : Clean single-column text, headings, paragraphs, and lists.
- * - "mixed"   : Editable text combined with standalone images or reliable data tables.
- * - "complex" : Illustrated step sequences, technical diagrams with callouts/arrows,
- *               overlapping graphic compositions, complex illustrated tables, or low
- *               reconstruction confidence (< 0.62) -> preserved visually at high resolution.
+ * - "mixed"   : Editable text combined with standalone images or smaller inline tables.
  */
 export function classifyDigitalPage(
   metrics: PageComplexityMetrics,
   mode: ConversionMode
 ): PageConversionDecision {
   const reasons: string[] = [];
-  let penalty = 0;
-
   const nonAxisVectors = metrics.curvePathCount + metrics.diagonalPathCount;
+
+  // FIRST: Explicit DATA TABLE page detection ("ES TABLA")
+  // Conditions: 0 or few images (<= 2), aligned H/V grid forming real table(s),
+  // regular columnar text, and no complex graphical cells inside the table.
+  const isCleanTablePage =
+    metrics.vectorTableCount > 0 &&
+    metrics.complexTableCount === 0 &&
+    metrics.rawImageCount <= 2 &&
+    metrics.overlappingImagePairs === 0 &&
+    metrics.textInsideImageCount === 0 &&
+    nonAxisVectors < 45;
+
+  if (isCleanTablePage) {
+    const strategy: PageOutputStrategy =
+      mode === "fidelity" ? "visual-page" : "editable-mixed";
+    return {
+      pageNumber: metrics.pageNumber,
+      category: "table",
+      strategy,
+      confidence: 0.96,
+      isEditable: strategy !== "visual-page",
+      reasons: [
+        mode === "fidelity"
+          ? "Tabla estructurada conservada visualmente en modo Máxima Fidelidad"
+          : `Página de tabla estructurada (${metrics.hLineCount} líneas H, ${metrics.vLineCount} líneas V) — reconstruida como tabla editable`,
+      ],
+      metrics,
+    };
+  }
+
+  let penalty = 0;
 
   // 1. Overlapping graphic compositions (badges/arrows layered on photos)
   if (metrics.overlappingImagePairs >= 1) {

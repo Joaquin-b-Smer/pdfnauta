@@ -344,18 +344,202 @@ function inferLineAlignment(
   return "left";
 }
 
+const PROTECTED_CONNECTORS = new Set([
+  "A",
+  "AL",
+  "DE",
+  "DEL",
+  "EL",
+  "EN",
+  "LA",
+  "LAS",
+  "LE",
+  "LO",
+  "LOS",
+  "NO",
+  "O",
+  "POR",
+  "CON",
+  "SIN",
+  "PARA",
+  "SI",
+  "SÍ",
+  "SU",
+  "SUS",
+  "UN",
+  "UNA",
+  "Y",
+  "E",
+  "U",
+  "THE",
+  "OF",
+  "IN",
+  "ON",
+  "TO",
+  "BY",
+  "FOR",
+  "AND",
+  "OR",
+  "NO.",
+  "N°",
+]);
+
+const PROTECTED_SHORT_NOUNS = new Set([
+  "MES",
+  "DIA",
+  "DÍA",
+  "AÑO",
+  "ANO",
+  "FIN",
+  "RED",
+  "LUZ",
+  "GAS",
+  "SOL",
+  "SUR",
+  "VER",
+  "DAR",
+  "SER",
+  "DOS",
+  "UNO",
+  "TRES",
+  "MAS",
+  "MÁS",
+  "SEIS",
+  "DIEZ",
+  "PLAN",
+  "ITEM",
+  "TIPO",
+  "ZONA",
+  "AREA",
+  "ÁREA",
+  "BASE",
+  "SEDE",
+  "HORA",
+  "DIAS",
+  "DÍAS",
+  "UNIT",
+  "PART",
+  "NAME",
+  "CODE",
+  "PAGE",
+  "DRAW",
+  "SECT",
+  "DATE",
+  "TOTAL",
+]);
+
+const SPANISH_WRAP_SUFFIX_REGEX =
+  /^(?:NES|CION|CIÓN|SION|SIÓN|STA|STAS|LES|RES|TES|DES|DAD|DADES|MENTE|MIENTO|BLE|BLES|RIO|RIA|RIOS|RIAS|ERO|ERA|EROS|ERAS|NTE|NTES|DOR|DORA|ADO|ADA|IDO|IDA|ES|OS|AS|ON|ÓN|EN|AN|BRE|BRO|BRA|TAD|TUD|URA|IVO|IVA|OSO|OSA|ICO|ICA|ACIÓ|ICIÓ|UCIÓ|ECIÓ|OCIÓ)$/i;
+
+const IMPOSSIBLE_SPANISH_END_REGEX =
+  /(?:[BCDFGKMPQTVW]|BR|CR|DR|FR|GR|PR|TR|BL|CL|FL|GL|PL|NT|ND|NC|NG|NS|RT|RD|RC|RG|LT|LD|LC|ST|SP|SC|MP|MB|ACIÓ|ICIÓ|UCIÓ|ECIÓ|OCIÓ)$/i;
+
+function shouldMergeNarrowCellTokens(w1: string, w2: string): boolean {
+  if (!/^[A-Za-zÁÉÍÓÚÑÜáéíóúñü]+$/.test(w1) || !/^[A-Za-zÁÉÍÓÚÑÜáéíóúñü]+$/.test(w2)) {
+    return false;
+  }
+
+  // Must share compatible casing (both ALL-CAPS, or lowercase continuation of Title/lower word)
+  const w1AllUpper = w1 === w1.toUpperCase();
+  const w2AllUpper = w2 === w2.toUpperCase();
+  const w2AllLower = w2 === w2.toLowerCase();
+  if (!(w1AllUpper && w2AllUpper) && !(!w1AllUpper && w2AllLower)) {
+    return false;
+  }
+
+  const u1 = w1.toUpperCase();
+  const u2 = w2.toUpperCase();
+
+  // Never merge protected prepositions/articles unless w1 ends in an impossible truncated stem
+  // followed by a 1-letter orphan (e.g. "DICIEMBR" + "E", "SITUACIÓ" + "N")
+  const w1Impossible = IMPOSSIBLE_SPANISH_END_REGEX.test(u1);
+  if (PROTECTED_CONNECTORS.has(u1)) return false;
+  if (PROTECTED_SHORT_NOUNS.has(u1) && !w1Impossible) return false;
+  if (PROTECTED_SHORT_NOUNS.has(u2)) return false;
+
+  // Rule 1: 1-letter orphan continuation (e.g. "SITUACIÓ" + "N", "DICIEMBR" + "E")
+  if (u2.length === 1) {
+    if (w1Impossible) return true;
+    // Letters like N, S, R, L, D, T, Z are never standalone Spanish words
+    if (!["Y", "O", "A", "E", "U"].includes(u2) && u1.length >= 3) return true;
+    return false;
+  }
+
+  if (PROTECTED_CONNECTORS.has(u2)) return false;
+
+  // Rule 2: Impossible truncated Spanish stem followed by short alphabetic continuation (<= 5 chars)
+  // e.g. "DICIEMBR" + "E", "DEPARTAMENT" + "O", "FEBRER" -> handled by Rule 3
+  if (w1Impossible && u1.length >= 3 && u2.length <= 5) {
+    return true;
+  }
+
+  // Rule 3: Common Spanish word-suffix fragment broken across narrow column lines
+  // e.g. "VACACIO" + "NES", "REVI" + "STA", "MIERCOL" + "ES", "SITU" + "ACIÓ"
+  if (u1.length >= 3 && SPANISH_WRAP_SUFFIX_REGEX.test(u2)) {
+    // Avoid merging complete common Spanish words ending in vowels with "EN" / "ES" / "OS" / "AS"
+    // unless w1 looks like a truncated stem (e.g. ends in L, R, IO, I, U, C, T, M, P, B, D, V)
+    if (u2.length === 2 && /[AE]$/.test(u1) && !/(?:IÓ|Á|É|Í|Ó|Ú)$/.test(u1)) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
 /**
- * Prunes completely empty columns from a table matrix and infers per-column alignment
- * (right-aligned for numeric/currency columns, left-aligned for text).
+ * Heals words broken across multiple lines inside narrow PDF table columns without hyphens
+ * (e.g. "SITU ACIÓ N" -> "SITUACIÓN", "VACACIO NES" -> "VACACIONES", "DICIEMBR E" -> "DICIEMBRE",
+ * "REVI STA" -> "REVISTA", "MIERCOL ES" -> "MIÉRCOLES") while preserving normal multi-word phrases.
  */
-export function normalizeTableMatrix(rows: string[][]): {
+export function healNarrowColumnWrappedText(raw: string): string {
+  const cleaned = cleanJoinedText(raw).replace(/([A-Za-zÁÉÍÓÚÑÜáéíóúñü])-\s+([A-Za-zÁÉÍÓÚÑÜáéíóúñü])/g, "$1$2");
+  if (!cleaned.includes(" ")) return cleaned;
+
+  let words = cleaned.split(" ");
+  for (let pass = 0; pass < 3; pass++) {
+    let changed = false;
+    const next: string[] = [];
+    let i = 0;
+    while (i < words.length) {
+      if (i + 1 < words.length && shouldMergeNarrowCellTokens(words[i], words[i + 1])) {
+        next.push(words[i] + words[i + 1]);
+        i += 2;
+        changed = true;
+      } else {
+        next.push(words[i]);
+        i++;
+      }
+    }
+    words = next;
+    if (!changed) break;
+  }
+
+  return words
+    .join(" ")
+    // Restore standard Spanish accent when "MIERCOL" + "ES" merges cleanly
+    .replace(/\bMIERCOLES\b/g, "MIÉRCOLES")
+    .replace(/\bmiercoles\b/g, "miércoles")
+    .replace(/\bMiercoles\b/g, "Miércoles");
+}
+
+/**
+ * Prunes completely empty columns from a table matrix, heals narrow-column wrapped headers
+ * and cell text, preserves proportional column widths from PDF grid bounds, and infers
+ * per-column alignment (right-aligned for numeric/currency columns, left-aligned for text).
+ */
+export function normalizeTableMatrix(
+  rows: string[][],
+  rawColBounds?: number[]
+): {
   rows: string[][];
   colAlignments: CellAlignment[];
+  colWidthsRatio?: number[];
 } {
   if (rows.length === 0) return { rows: [], colAlignments: [] };
   const maxCols = Math.max(...rows.map((r) => r.length));
   const padded = rows.map((r) => {
-    const copy = r.map((c) => cleanJoinedText(c));
+    const copy = r.map((c) => healNarrowColumnWrappedText(c));
     while (copy.length < maxCols) copy.push("");
     return copy;
   });
@@ -392,7 +576,18 @@ export function normalizeTableMatrix(rows: string[][]): {
     }
   }
 
-  return { rows: cleanedRows, colAlignments };
+  let colWidthsRatio: number[] | undefined;
+  if (rawColBounds && rawColBounds.length === maxCols + 1 && keptColIndices.length > 0) {
+    const rawWidths = keptColIndices.map((c) =>
+      Math.max(12, rawColBounds[c + 1] - rawColBounds[c])
+    );
+    const totalW = rawWidths.reduce((a, b) => a + b, 0);
+    if (totalW > 0) {
+      colWidthsRatio = rawWidths.map((w) => w / totalW);
+    }
+  }
+
+  return { rows: cleanedRows, colAlignments, colWidthsRatio };
 }
 
 /**

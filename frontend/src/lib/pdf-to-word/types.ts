@@ -2,7 +2,7 @@ import type { BoundingBox, PdfToken, TableMergeRange } from "@/lib/pdf-to-excel/
 
 export type ConversionMode = "editable" | "fidelity";
 
-export type PageComplexityCategory = "simple" | "mixed" | "complex";
+export type PageComplexityCategory = "table" | "simple" | "mixed" | "complex";
 
 export type PageOutputStrategy =
   | "editable-text"
@@ -71,6 +71,8 @@ export type StructuredBlock =
       merges?: TableMergeRange[];
       hasHeader?: boolean;
       colAlignments?: CellAlignment[];
+      /** Exact proportional column widths (0..1, summing to 1) from PDF vertical grid lines */
+      colWidthsRatio?: number[];
     }
   | {
       type: "graphic";

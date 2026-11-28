@@ -82,6 +82,14 @@ export async function buildWordDocumentBlob(
     const h2HalfPt = compactPage ? 22 : 24; // 11pt vs 12pt
     const tableHalfPt = compactPage ? 17 : 19; // 8.5pt vs 9.5pt
 
+    // Physical printable width in DXA twips (respecting landscape horizontal width!)
+    const physicalWidthTwips = Math.max(2880, Math.round(pageData.pageWidthPt * 20));
+    const physicalHeightTwips = Math.max(2880, Math.round(pageData.pageHeightPt * 20));
+    const printableWidthTwips = Math.max(
+      2400,
+      physicalWidthTwips - Math.round((marginsPt.left + marginsPt.right) * 20)
+    );
+
     const children: Array<
       InstanceType<typeof Paragraph> | InstanceType<typeof Table>
     > = [];
@@ -180,7 +188,21 @@ export async function buildWordDocumentBlob(
           );
         } else if (block.type === "table") {
           const colCount = Math.max(1, block.rows[0]?.length || 1);
-          const colPct = Math.floor(100 / colCount);
+          const isWideDenseTable = colCount >= 8;
+          const cellFontHalfPt = isWideDenseTable ? 15 : tableHalfPt;
+          const cellPadX = isWideDenseTable ? 50 : 90;
+          const cellPadY = isWideDenseTable ? 45 : 65;
+
+          // Compute exact DXA column widths from PDF grid proportions (or equal fallback)
+          const ratios =
+            block.colWidthsRatio && block.colWidthsRatio.length === colCount
+              ? block.colWidthsRatio
+              : Array<number>(colCount).fill(1 / colCount);
+          const ratioSum = ratios.reduce((a, b) => a + b, 0) || 1;
+          const colWidthsDxa = ratios.map((r) =>
+            Math.max(360, Math.round((r / ratioSum) * printableWidthTwips))
+          );
+
           const thinBorder = {
             style: BorderStyle.SINGLE,
             size: 4,
@@ -207,11 +229,15 @@ export async function buildWordDocumentBlob(
               const span = mergeSpans.get(`${rowIdx}:${cIdx}`) ?? 1;
               const cellText = sanitizeXmlText(row[cIdx] ?? "");
               const colAlign = block.colAlignments?.[cIdx] ?? "left";
+              let spanWidthDxa = 0;
+              for (let s = 0; s < span && cIdx + s < colWidthsDxa.length; s++) {
+                spanWidthDxa += colWidthsDxa[cIdx + s];
+              }
 
               rowCells.push(
                 new TableCell({
                   columnSpan: span > 1 ? span : undefined,
-                  width: { size: colPct * span, type: WidthType.PERCENTAGE },
+                  width: { size: spanWidthDxa, type: WidthType.DXA },
                   shading: isHeader
                     ? {
                         type: ShadingType.CLEAR,
@@ -219,7 +245,7 @@ export async function buildWordDocumentBlob(
                         fill: "F1F5F9",
                       }
                     : undefined,
-                  margins: { top: 65, bottom: 65, left: 90, right: 90 },
+                  margins: { top: cellPadY, bottom: cellPadY, left: cellPadX, right: cellPadX },
                   borders: {
                     top: thinBorder,
                     bottom: thinBorder,
@@ -235,7 +261,7 @@ export async function buildWordDocumentBlob(
                           text: cellText,
                           bold: isHeader,
                           font: "Calibri",
-                          size: tableHalfPt,
+                          size: cellFontHalfPt,
                           color: "111827",
                         }),
                       ],
@@ -247,13 +273,16 @@ export async function buildWordDocumentBlob(
 
             return new TableRow({
               tableHeader: isHeader,
+              cantSplit: true,
               children: rowCells,
             });
           });
 
+          const totalTableDxa = colWidthsDxa.reduce((a, b) => a + b, 0);
           children.push(
             new Table({
-              width: { size: 100, type: WidthType.PERCENTAGE },
+              columnWidths: colWidthsDxa,
+              width: { size: totalTableDxa, type: WidthType.DXA },
               rows: tableRows,
             })
           );
@@ -262,22 +291,27 @@ export async function buildWordDocumentBlob(
       }
     }
 
-    // docx expects portrait dimensions in width/height when orientation is PORTRAIT,
-    // and handles LANDSCAPE when width/height reflect the physical page axes.
-    const widthTwips = Math.max(2880, Math.round(pageData.pageWidthPt * 20));
-    const heightTwips = Math.max(2880, Math.round(pageData.pageHeightPt * 20));
+    // IMPORTANT: docx@9 swaps width and height internally when orientation === LANDSCAPE!
+    // Passing short-edge as width and long-edge as height produces valid OOXML:
+    // <w:pgSz w:w="16840" w:h="11900" w:orient="landscape"/> (true wide landscape page!).
+    const isLandscape = pageData.orientation === "landscape";
+    const sizeWidthTwips = isLandscape
+      ? Math.min(physicalWidthTwips, physicalHeightTwips)
+      : physicalWidthTwips;
+    const sizeHeightTwips = isLandscape
+      ? Math.max(physicalWidthTwips, physicalHeightTwips)
+      : physicalHeightTwips;
 
     return {
       properties: {
         type: idx === 0 ? undefined : SectionType.NEXT_PAGE,
         page: {
           size: {
-            width: widthTwips,
-            height: heightTwips,
-            orientation:
-              pageData.orientation === "landscape"
-                ? PageOrientation.LANDSCAPE
-                : PageOrientation.PORTRAIT,
+            width: sizeWidthTwips,
+            height: sizeHeightTwips,
+            orientation: isLandscape
+              ? PageOrientation.LANDSCAPE
+              : PageOrientation.PORTRAIT,
           },
           margin: {
             top: Math.round(marginsPt.top * 20),

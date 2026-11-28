@@ -3,7 +3,6 @@
 import * as React from "react";
 import {
   FileText,
-  ScanText,
   Download,
   Loader2,
   AlertCircle,
@@ -52,8 +51,6 @@ export function PdfToWordTool() {
   const { consumePendingFile } = usePendingFile();
   const [file, setFile] = React.useState<File | null>(null);
   const [mode, setMode] = React.useState<ConversionMode>("editable");
-  const [preserveImages, setPreserveImages] = React.useState(true);
-  const [forceOcr, setForceOcr] = React.useState(false);
 
   const [processing, setProcessing] = React.useState(false);
   const [progress, setProgress] = React.useState<ConversionProgress>({
@@ -109,8 +106,6 @@ export function PdfToWordTool() {
     try {
       const converted = await convertPdfToWordClientSide(file, {
         mode,
-        forceOcr: mode === "editable" ? forceOcr : false,
-        preserveImages: mode === "fidelity" ? true : preserveImages,
         onProgress: setProgress,
       });
 
@@ -260,57 +255,6 @@ export function PdfToWordTool() {
               </button>
             </div>
           </div>
-
-          {/* Options specific to Editable mode */}
-          {mode === "editable" && (
-            <div className="space-y-3">
-              <label className="flex cursor-pointer items-start justify-between gap-4 rounded-xl border border-border bg-background/70 p-4 transition-colors hover:border-[#FACC15]/60">
-                <div className="flex items-start gap-3">
-                  <ImageIcon className="mt-0.5 h-5 w-5 shrink-0 text-[#CA8A04] dark:text-[#FACC15]" />
-                  <div>
-                    <p className="text-sm font-bold text-foreground">
-                      Conservar imágenes, diagramas y páginas complejas
-                    </p>
-                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                      Extrae fotos y gráficos respetando proporciones y orden de lectura;
-                      si una página o tabla es demasiado compleja, la conserva visualmente
-                      sin romper el diseño.
-                    </p>
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={preserveImages}
-                  disabled={processing}
-                  onChange={(e) => setPreserveImages(e.target.checked)}
-                  className="mt-1 h-5 w-5 shrink-0 accent-[#FACC15]"
-                />
-              </label>
-
-              <label className="flex cursor-pointer items-start justify-between gap-4 rounded-xl border border-border bg-background/70 p-4 transition-colors hover:border-[#FACC15]/60">
-                <div className="flex items-start gap-3">
-                  <ScanText className="mt-0.5 h-5 w-5 shrink-0 text-[#CA8A04] dark:text-[#FACC15]" />
-                  <div>
-                    <p className="text-sm font-bold text-foreground">
-                      Forzar OCR en todas las páginas (Español)
-                    </p>
-                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                      Por defecto detectamos automáticamente si cada página es texto o
-                      escaneo/foto. Activá esta opción solo si querés leer todas las
-                      páginas con OCR a 200 DPI.
-                    </p>
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={forceOcr}
-                  disabled={processing}
-                  onChange={(e) => setForceOcr(e.target.checked)}
-                  className="mt-1 h-5 w-5 shrink-0 accent-[#FACC15]"
-                />
-              </label>
-            </div>
-          )}
 
           {/* Real Progress Bar */}
           {processing && (
@@ -486,8 +430,7 @@ export function PdfToWordTool() {
               ) : (
                 <>
                   <Download className="h-5 w-5" />
-                  Convertir a Word (
-                  {mode === "fidelity" ? "Máxima Fidelidad" : "Editable"})
+                  Convertir a Word
                 </>
               )}
             </Button>
@@ -498,8 +441,8 @@ export function PdfToWordTool() {
       <p className="flex items-center justify-center gap-1.5 text-center text-xs text-muted-foreground">
         <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
         <span>
-          Tus archivos nunca salen de tu celular o PC. Todo el análisis, clasificación y
-          armado del Word ocurren localmente.
+          Privacidad: Todo el procesamiento ocurre en tu navegador. Tus archivos nunca
+          salen de tu celular o PC.
         </span>
       </p>
     </div>
