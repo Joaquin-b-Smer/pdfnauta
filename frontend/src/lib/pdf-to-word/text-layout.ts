@@ -426,58 +426,83 @@ const PROTECTED_SHORT_NOUNS = new Set([
   "SECT",
   "DATE",
   "TOTAL",
+  "PEND",
+  "PERDIO",
+  "PERDIÓ",
+  "COD",
+  "CÓD",
+  "BAJA",
+  "LUN",
+  "MAR",
+  "MIER",
+  "MIERC",
+  "MIERCO",
+  "JUE",
+  "JUEV",
+  "VIE",
+  "VIER",
+  "SAB",
+  "DOM",
 ]);
 
 const SPANISH_WRAP_SUFFIX_REGEX =
-  /^(?:NES|CION|CIÓN|SION|SIÓN|STA|STAS|LES|RES|TES|DES|DAD|DADES|MENTE|MIENTO|BLE|BLES|RIO|RIA|RIOS|RIAS|ERO|ERA|EROS|ERAS|NTE|NTES|DOR|DORA|ADO|ADA|IDO|IDA|ES|OS|AS|ON|ÓN|EN|AN|BRE|BRO|BRA|TAD|TUD|URA|IVO|IVA|OSO|OSA|ICO|ICA|ACIÓ|ICIÓ|UCIÓ|ECIÓ|OCIÓ)$/i;
+  /^(?:NES|CION|CIÓN|SION|SIÓN|STA|STAS|LES|RES|TES|DES|DAD|DADES|MENTE|MIENTO|BLE|BLES|RIO|RIA|RIOS|RIAS|ERO|ERA|EROS|ERAS|NTE|NTES|DOR|DORA|ADO|ADA|IDO|IDA|ES|OS|AS|ON|ÓN|EN|AN|BRE|BRO|BRA|TAD|TUD|URA|IVO|IVA|OSO|OSA|ICO|ICA|ACIÓ|ICIÓ|UCIÓ|ECIÓ|OCIÓ|VO|VA|VOS|VAS)$/i;
 
 const IMPOSSIBLE_SPANISH_END_REGEX =
   /(?:[BCDFGKMPQTVW]|BR|CR|DR|FR|GR|PR|TR|BL|CL|FL|GL|PL|NT|ND|NC|NG|NS|RT|RD|RC|RG|LT|LD|LC|ST|SP|SC|MP|MB|ACIÓ|ICIÓ|UCIÓ|ECIÓ|OCIÓ)$/i;
 
-function shouldMergeNarrowCellTokens(w1: string, w2: string): boolean {
-  if (!/^[A-Za-zÁÉÍÓÚÑÜáéíóúñü]+$/.test(w1) || !/^[A-Za-zÁÉÍÓÚÑÜáéíóúñü]+$/.test(w2)) {
+function shouldMergeNarrowCellTokens(rawW1: string, rawW2: string): boolean {
+  // Never merge abbreviations ending in "." (e.g. "PEND" + "CÓD.", "15" + "DIC.")
+  if (rawW1.endsWith(".") || rawW2.endsWith(".")) return false;
+
+  // Allow trailing comma/semicolon on w2 (e.g. "CASTRONUO" + "VO,")
+  const w1 = rawW1;
+  const w2Clean = rawW2.replace(/[,;:!?]+$/, "");
+  if (!w2Clean) return false;
+
+  if (!/^[A-Za-zÁÉÍÓÚÑÜáéíóúñü]+$/.test(w1) || !/^[A-Za-zÁÉÍÓÚÑÜáéíóúñü]+$/.test(w2Clean)) {
     return false;
   }
 
   // Must share compatible casing (both ALL-CAPS, or lowercase continuation of Title/lower word)
   const w1AllUpper = w1 === w1.toUpperCase();
-  const w2AllUpper = w2 === w2.toUpperCase();
-  const w2AllLower = w2 === w2.toLowerCase();
+  const w2AllUpper = w2Clean === w2Clean.toUpperCase();
+  const w2AllLower = w2Clean === w2Clean.toLowerCase();
   if (!(w1AllUpper && w2AllUpper) && !(!w1AllUpper && w2AllLower)) {
     return false;
   }
 
   const u1 = w1.toUpperCase();
-  const u2 = w2.toUpperCase();
+  const u2 = w2Clean.toUpperCase();
 
-  // Never merge protected prepositions/articles unless w1 ends in an impossible truncated stem
-  // followed by a 1-letter orphan (e.g. "DICIEMBR" + "E", "SITUACIÓ" + "N")
+  // Never merge protected prepositions/articles/abbreviations
   const w1Impossible = IMPOSSIBLE_SPANISH_END_REGEX.test(u1);
   if (PROTECTED_CONNECTORS.has(u1)) return false;
-  if (PROTECTED_SHORT_NOUNS.has(u1) && !w1Impossible) return false;
+  if (PROTECTED_SHORT_NOUNS.has(u1)) return false;
   if (PROTECTED_SHORT_NOUNS.has(u2)) return false;
 
   // Rule 1: 1-letter orphan continuation (e.g. "SITUACIÓ" + "N", "DICIEMBR" + "E")
   if (u2.length === 1) {
+    // Never merge Spanish "X" (= "por", e.g. "PERDIO X COD 03")
+    if (u2 === "X") return false;
     if (w1Impossible) return true;
     // Letters like N, S, R, L, D, T, Z are never standalone Spanish words
-    if (!["Y", "O", "A", "E", "U"].includes(u2) && u1.length >= 3) return true;
+    if (!["Y", "O", "A", "E", "U", "X"].includes(u2) && u1.length >= 3) return true;
     return false;
   }
 
   if (PROTECTED_CONNECTORS.has(u2)) return false;
 
   // Rule 2: Impossible truncated Spanish stem followed by short alphabetic continuation (<= 5 chars)
-  // e.g. "DICIEMBR" + "E", "DEPARTAMENT" + "O", "FEBRER" -> handled by Rule 3
+  // e.g. "DICIEMBR" + "E", "DEPARTAMENT" + "O"
   if (w1Impossible && u1.length >= 3 && u2.length <= 5) {
     return true;
   }
 
   // Rule 3: Common Spanish word-suffix fragment broken across narrow column lines
-  // e.g. "VACACIO" + "NES", "REVI" + "STA", "MIERCOL" + "ES", "SITU" + "ACIÓ"
+  // e.g. "VACACIO" + "NES", "REVI" + "STA", "MIERCOL" + "ES", "SITU" + "ACIÓ", "CASTRONUO" + "VO,"
   if (u1.length >= 3 && SPANISH_WRAP_SUFFIX_REGEX.test(u2)) {
-    // Avoid merging complete common Spanish words ending in vowels with "EN" / "ES" / "OS" / "AS"
-    // unless w1 looks like a truncated stem (e.g. ends in L, R, IO, I, U, C, T, M, P, B, D, V)
+    if ((u2 === "VO" || u2 === "VA") && u1.length < 5) return false;
     if (u2.length === 2 && /[AE]$/.test(u1) && !/(?:IÓ|Á|É|Í|Ó|Ú)$/.test(u1)) {
       return false;
     }

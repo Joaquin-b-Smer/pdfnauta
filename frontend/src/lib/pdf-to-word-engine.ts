@@ -2,13 +2,11 @@
 
 import type { PDFPageProxy } from "pdfjs-dist";
 import { loadPdfJsDocument } from "@/lib/pdf-client";
-import { extractPageVectorGeometry } from "@/lib/pdf-to-excel/vector-lines";
 import {
   classifyOcrImageRegion,
   detectRasterGridLinesInCanvas,
 } from "@/lib/pdf-to-excel/page-regions";
-import { reconstructTablesOnPage } from "@/lib/pdf-to-excel/table-reconstructor";
-import type { PdfToken } from "@/lib/pdf-to-excel/types";
+import type { PdfToken, VectorGridRegion } from "@/lib/pdf-to-excel/types";
 import {
   buildWordDocumentBlob,
   computePageMarginsPt,
@@ -24,12 +22,16 @@ import {
   evaluateTableReliability,
 } from "@/lib/pdf-to-word/page-classifier";
 import {
+  detectWordVectorGrids,
+  extractStructuredTableFromWordGrid,
+} from "@/lib/pdf-to-word/table-grid";
+import {
   extractNativeTokensFromPage,
-  normalizeTableMatrix,
   reconstructCleanDiagramText,
   reconstructTextBlocks,
 } from "@/lib/pdf-to-word/text-layout";
 import type {
+  CellAlignment,
   ConversionMode,
   ConversionProgress,
   DetectedGraphicBox,
@@ -296,71 +298,45 @@ export async function convertPdfToWordClientSide(
       if (!needsOcr) {
         textPages++;
 
-        // Step 1: Extract vector geometry + operator/graphic stats in parallel-ready passes
-        const vectorGeometry = await extractPageVectorGeometry(page);
+        // Step 1: Detect Word-resilient vector table grids + operator/graphic stats
+        const wordGrids = await detectWordVectorGrids(page);
         const { opStats, graphics: detectedGraphics } =
-          await inspectPageGraphicsAndOperators(page, vectorGeometry.gridRegions);
+          await inspectPageGraphicsAndOperators(page, wordGrids.gridRegions);
 
-        // Step 2: Pre-reconstruct any vector tables and score their reliability
-        const vectorTables =
-          vectorGeometry.gridRegions.length > 0
-            ? reconstructTablesOnPage({
-                tokens: native.tokens,
-                vectorGeometry,
-                pageWidth: native.pageWidth,
-                pageNumber: pageNum,
-                isOcrPage: false,
-                requireMultiColumn: true,
-              }).filter((vt) => vt.method === "vector-grid")
-            : [];
-
+        // Step 2: Extract structured cell-by-cell tables from each vector grid and score reliability
         const tableEvaluations: Array<{
-          table: (typeof vectorTables)[number];
-          region: (typeof vectorGeometry.gridRegions)[number] | undefined;
+          region: VectorGridRegion;
+          rows: string[][];
+          colWidthsRatio: number[];
+          colAlignments: CellAlignment[];
+          hasHeader: boolean;
+          consumedTokens: PdfToken[];
           reliable: boolean;
         }> = [];
-        const usedRegionIndices = new Set<number>();
 
-        for (const vt of vectorTables) {
-          let matchIdx = vectorGeometry.gridRegions.findIndex(
-            (r, idx) =>
-              !usedRegionIndices.has(idx) &&
-              Math.abs(r.colBounds[0] - (vt.rawDiagnostics.columnBounds[0] ?? -999)) <= 10
-          );
-          if (matchIdx === -1) {
-            matchIdx = vectorGeometry.gridRegions.findIndex(
-              (_, idx) => !usedRegionIndices.has(idx)
-            );
-          }
-          const region = matchIdx >= 0 ? vectorGeometry.gridRegions[matchIdx] : undefined;
-          if (matchIdx >= 0) usedRegionIndices.add(matchIdx);
-
-          const reliability = region
-            ? evaluateTableReliability({
-                region,
-                rows: vt.rows,
-                rawImageBoxes: opStats.rawImageBoxes,
-                vectorGraphicBoxes: opStats.vectorGraphicBoxes,
-              })
-            : {
-                isRealTable: false,
-                reliable: false,
-                score: 0,
-                reasons: ["Sin límites vectoriales claros"],
-              };
+        for (const region of wordGrids.gridRegions) {
+          const extracted = extractStructuredTableFromWordGrid(region, native.tokens);
+          const reliability = evaluateTableReliability({
+            region,
+            rows: extracted.rows,
+            rawImageBoxes: opStats.rawImageBoxes,
+            vectorGraphicBoxes: opStats.vectorGraphicBoxes,
+          });
 
           if (reliability.isRealTable) {
             tableEvaluations.push({
-              table: vt,
               region,
+              rows: extracted.rows,
+              colWidthsRatio: extracted.colWidthsRatio,
+              colAlignments: extracted.colAlignments,
+              hasHeader: extracted.hasHeader,
+              consumedTokens: extracted.consumedTokens,
               reliable: reliability.reliable,
             });
           }
         }
 
-        const realTableRegions = tableEvaluations
-          .map((te) => te.region)
-          .filter((r): r is NonNullable<typeof r> => Boolean(r));
+        const realTableRegions = tableEvaluations.map((te) => te.region);
         const complexTableCount = tableEvaluations.filter((te) => !te.reliable).length;
 
         // Step 3: Build real metrics & run automatic confidence classifier
@@ -452,28 +428,15 @@ export async function convertPdfToWordClientSide(
           // 3A. Insert reliable editable tables; turn unreliable graphical tables into crisp PNG regions
           for (const te of tableEvaluations) {
             const region = te.region;
-            if (region) {
-              for (const tok of native.tokens) {
-                const cx = (tok.x0 + tok.x1) / 2;
-                const cy = (tok.y0 + tok.y1) / 2;
-                if (
-                  cx >= region.x0 - 5 &&
-                  cx <= region.x1 + 5 &&
-                  cy >= region.y0 - 5 &&
-                  cy <= region.y1 + 5
-                ) {
-                  consumedTokens.add(tok);
-                }
-              }
+            for (const tok of te.consumedTokens) {
+              consumedTokens.add(tok);
             }
 
             if (te.reliable) {
-              const normalized = normalizeTableMatrix(te.table.rows, region?.colBounds);
-              if (normalized.rows.length > 0 && (normalized.rows[0]?.length ?? 0) >= 2) {
-                const colCount = normalized.rows[0].length;
-                let finalRows = normalized.rows;
-                let finalMerges = te.table.merges;
-                let hasHeader = te.table.hasDetectedHeader;
+              if (te.rows.length > 0 && (te.rows[0]?.length ?? 0) >= 2) {
+                const colCount = te.rows[0].length;
+                let finalRows = te.rows;
+                let hasHeader = te.hasHeader;
 
                 const firstRowWords = new Set(
                   finalRows[0].flatMap((c) => c.toUpperCase().split(/\s+/).filter(Boolean))
@@ -502,11 +465,6 @@ export async function convertPdfToWordClientSide(
                 if (isContinuationDataRow && lastTableHeader) {
                   // Continuation page of a multi-page table without repeated header: prepend previous header!
                   finalRows = [lastTableHeader.headerRow, ...finalRows];
-                  finalMerges = finalMerges?.map((m) => ({
-                    ...m,
-                    startRow: m.startRow + 1,
-                    endRow: m.endRow + 1,
-                  }));
                   hasHeader = true;
                 } else if (hasHeader) {
                   lastTableHeader = { colCount, headerRow: finalRows[0] };
@@ -514,16 +472,15 @@ export async function convertPdfToWordClientSide(
 
                 pageBlocks.push({
                   type: "table",
-                  y0: region?.y0 ?? 0,
+                  y0: region.y0,
                   rows: finalRows,
-                  merges: finalMerges,
                   hasHeader,
-                  colAlignments: normalized.colAlignments,
-                  colWidthsRatio: normalized.colWidthsRatio,
+                  colAlignments: te.colAlignments,
+                  colWidthsRatio: te.colWidthsRatio,
                 });
                 tablesDetected++;
               }
-            } else if (preserveImages && region) {
+            } else if (preserveImages) {
               visualTableRegions.push({
                 kind: "table-visual",
                 x0: Math.max(0, region.x0 - 4),

@@ -73,12 +73,17 @@ export function evaluateTableReliability(params: {
       ? nonEmptyLengths.reduce((a, b) => a + b, 0) / nonEmptyLengths.length
       : 0;
   const hasRealGridLines =
-    region.hSegments.length >= 3 || region.vSegments.length >= 3;
+    region.hSegments.length >= 3 ||
+    region.vSegments.length >= 3 ||
+    region.colBounds.length >= 4;
+
+  // Allow genuine single-row multi-column header bands (e.g. final orphan header page with >= 4 cols)
+  const isStandaloneMultiColHeader =
+    rows.length === 1 && colCount >= 4 && multiCellRows === 1 && region.colBounds.length >= 5;
 
   if (
-    rows.length < 2 ||
+    (!isStandaloneMultiColHeader && (rows.length < 2 || multiCellRows < 2)) ||
     colCount < 2 ||
-    multiCellRows < 2 ||
     !hasRealGridLines ||
     (maxCellLen > 280 && rows.length <= 4) ||
     avgCellLen > 140

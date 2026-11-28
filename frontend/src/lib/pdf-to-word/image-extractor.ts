@@ -231,6 +231,12 @@ export async function inspectPageGraphicsAndOperators(
             const ry = coords[ci++];
             const rw = coords[ci++];
             const rh = coords[ci++];
+            const [ax, ay] = applyPoint(ctm, rx, ry);
+            const [bx, by] = applyPoint(ctm, rx + rw, ry + rh);
+            const absW = Math.abs(bx - ax);
+            const absH = Math.abs(by - ay);
+            if (absH <= 3.5 && absW >= 12) hLineCount++;
+            else if (absW <= 3.5 && absH >= 10) vLineCount++;
             includePt(rx, ry);
             includePt(rx + rw, ry + rh);
           }
