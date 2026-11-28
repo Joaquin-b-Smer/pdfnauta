@@ -283,15 +283,25 @@ export async function convertPdfToWordClientSide(
                 rawImageBoxes: opStats.rawImageBoxes,
                 vectorGraphicBoxes: opStats.vectorGraphicBoxes,
               })
-            : { reliable: false, score: 0.3, reasons: ["Sin límites vectoriales claros"] };
+            : {
+                isRealTable: false,
+                reliable: false,
+                score: 0,
+                reasons: ["Sin límites vectoriales claros"],
+              };
 
-          tableEvaluations.push({
-            table: vt,
-            region,
-            reliable: reliability.reliable,
-          });
+          if (reliability.isRealTable) {
+            tableEvaluations.push({
+              table: vt,
+              region,
+              reliable: reliability.reliable,
+            });
+          }
         }
 
+        const realTableRegions = tableEvaluations
+          .map((te) => te.region)
+          .filter((r): r is NonNullable<typeof r> => Boolean(r));
         const complexTableCount = tableEvaluations.filter((te) => !te.reliable).length;
 
         // Step 3: Build real metrics & run automatic confidence classifier
@@ -305,7 +315,7 @@ export async function convertPdfToWordClientSide(
           duplicateOverstrikeCount: native.duplicateOverstrikeCount,
           opStats,
           mergedGraphics: detectedGraphics,
-          gridRegions: vectorGeometry.gridRegions,
+          gridRegions: realTableRegions,
           complexTableCount,
         });
 

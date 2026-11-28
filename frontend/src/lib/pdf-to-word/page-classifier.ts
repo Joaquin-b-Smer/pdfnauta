@@ -25,6 +25,8 @@ export interface OperatorComplexityStats {
 }
 
 export interface TableReliabilityResult {
+  /** False when the detected box is merely a decorative banner/page-frame, not a real table */
+  isRealTable: boolean;
   reliable: boolean;
   score: number;
   reasons: string[];
@@ -42,9 +44,9 @@ function overlapRatio(inner: BoundingBox, outer: BoundingBox): number {
 }
 
 /**
- * Evaluates whether a detected vector table can be reliably reconstructed as an editable
- * Word table, or whether it contains embedded photos, icons, or complex graphical cells
- * that must be preserved visually as a high-resolution image.
+ * Evaluates whether a detected vector grid is a genuine table and whether it can be
+ * reliably reconstructed as an editable Word table, or whether it contains embedded
+ * photos/icons/symbols that must be preserved visually as a high-resolution image.
  */
 export function evaluateTableReliability(params: {
   region: VectorGridRegion;
@@ -54,6 +56,41 @@ export function evaluateTableReliability(params: {
 }): TableReliabilityResult {
   const { region, rows, rawImageBoxes, vectorGraphicBoxes } = params;
   const reasons: string[] = [];
+
+  // Guard 1: Reject decorative header banners, callout boxes, and single page frames
+  // that contain body paragraphs/bullets rather than genuine tabular rows & columns.
+  const colCount = rows[0]?.length ?? 0;
+  const multiCellRows = rows.filter(
+    (r) => r.filter((c) => c.trim().length > 0).length >= 2
+  ).length;
+  const nonEmptyLengths = rows
+    .flat()
+    .map((c) => c.trim().length)
+    .filter((len) => len > 0);
+  const maxCellLen = nonEmptyLengths.length > 0 ? Math.max(...nonEmptyLengths) : 0;
+  const avgCellLen =
+    nonEmptyLengths.length > 0
+      ? nonEmptyLengths.reduce((a, b) => a + b, 0) / nonEmptyLengths.length
+      : 0;
+  const hasRealGridLines =
+    region.hSegments.length >= 3 || region.vSegments.length >= 3;
+
+  if (
+    rows.length < 2 ||
+    colCount < 2 ||
+    multiCellRows < 2 ||
+    !hasRealGridLines ||
+    (maxCellLen > 280 && rows.length <= 4) ||
+    avgCellLen > 140
+  ) {
+    return {
+      isRealTable: false,
+      reliable: false,
+      score: 0,
+      reasons: ["Marco o recuadro decorativo (no es una tabla de datos)"],
+    };
+  }
+
   let score = 1.0;
 
   const imagesInside = rawImageBoxes.filter(
@@ -73,22 +110,17 @@ export function evaluateTableReliability(params: {
   }
 
   const totalCells = rows.reduce((acc, r) => acc + r.length, 0);
-  const nonEmptyCells = rows.reduce(
-    (acc, r) => acc + r.filter((c) => c.trim().length > 0).length,
-    0
-  );
+  const nonEmptyCells = nonEmptyLengths.length;
   const fillRatio = totalCells > 0 ? nonEmptyCells / totalCells : 0;
 
-  if (rows.length === 0 || (rows[0]?.length ?? 0) < 2) {
-    score -= 0.5;
-    reasons.push("Estructura de filas/columnas insuficiente");
-  } else if (fillRatio < 0.28) {
+  if (fillRatio < 0.28) {
     score -= 0.3;
     reasons.push(`Baja densidad de celdas con texto (${Math.round(fillRatio * 100)}%)`);
   }
 
   score = Math.max(0, Math.min(1, Number(score.toFixed(2))));
   return {
+    isRealTable: true,
     reliable: score >= 0.62 && imagesInside === 0 && curvesInside < 10,
     score,
     reasons,
@@ -343,6 +375,19 @@ export function classifyDigitalPage(
   if (metrics.rotatedTextCount >= 3) {
     penalty += 0.22;
     reasons.push(`${metrics.rotatedTextCount} textos rotados`);
+  }
+
+  // 9. Graphic cover / poster page (sparse title text + hero photo + vector brand artwork)
+  if (
+    metrics.tokenCount <= 12 &&
+    metrics.charCount < 180 &&
+    metrics.rawImageCount >= 1 &&
+    nonAxisVectors >= 15
+  ) {
+    penalty += 0.42;
+    reasons.push(
+      "Portada o lámina gráfica con diseño visual (foto + arte vectorial + texto escaso)"
+    );
   }
 
   const confidence = Math.max(0.05, Math.min(1, Number((1 - penalty).toFixed(2))));
