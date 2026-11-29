@@ -15,7 +15,7 @@
   },
   "betaBanner": {
     "title": "PDFNauta by JoApps — 100% en tu navegador:",
-    "beforeLocal": "sin registro, sin marcas de agua y sin servidores que se duerman. Las 10 herramientas corren",
+    "beforeLocal": "sin registro, sin marcas de agua y sin servidores que se duerman. Las 11 herramientas corren",
     "localHighlight": "100% en tu dispositivo",
     "middle": "con privacidad total y",
     "limit": "cero subida de archivos",
@@ -27,7 +27,7 @@
     "titleBefore": "Domina tus documentos",
     "titleAccent": "PDF",
     "titleAfter": "sin registros ni esperas.",
-    "subtitleBefore": "10 herramientas esenciales que corren",
+    "subtitleBefore": "11 herramientas esenciales que corren",
     "subtitleStrong": "100% en tu navegador y celular",
     "subtitleAfter": "sin subir archivos a ningún servidor: convierte PDF a Word con OCR, extrae tablas a Excel, comprime, une, firma y protege al instante.",
     "badgeLocal": "100% en tu dispositivo",
@@ -48,7 +48,7 @@
     "searchAria": "Buscar herramienta",
     "clearSearchAria": "Limpiar búsqueda",
     "emptyTitle": "No encontramos herramientas que coincidan con",
-    "emptyReset": "Ver las 10 herramientas disponibles",
+    "emptyReset": "Ver las 11 herramientas disponibles",
     "badgeLocal": "Local • 100% Privado",
     "openAction": "Abrir"
   },
@@ -124,6 +124,13 @@
       "shortTitle": "Comprimir",
       "description": "Reduce el peso de tus PDF eligiendo entre 3 niveles (Extrema, Recomendada, Baja) directamente en tu navegador.",
       "highlights": ["3 niveles de compresión", "Porcentaje de ahorro", "100% local y privado"]
+    },
+    "modificar-pdf": {
+      "title": "Modificador de PDF",
+      "shortTitle": "Modificar PDF",
+      "description": "Editá palabras, títulos, valores o fechas directamente sobre el PDF original conservando tipografía, colores y diseño.",
+      "pageSubtitle": "Buscá y reemplazá texto o hacé clic sobre cualquier palabra del PDF manteniendo tipografía, imágenes y paginación originales.",
+      "highlights": ["Edición directa", "Antes / Después", "Respeta tipografía"]
     }
   },
   "footer": {

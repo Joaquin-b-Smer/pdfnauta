@@ -12,6 +12,7 @@ import {
   FileText,
   FileSpreadsheet,
   Minimize2,
+  FilePenLine,
 } from "lucide-react";
 import type { ToolIconName } from "@/lib/tools";
 
@@ -43,5 +44,7 @@ export function ToolIcon({
       return <FileSpreadsheet className={className} />;
     case "compress":
       return <Minimize2 className={className} />;
+    case "modify":
+      return <FilePenLine className={className} />;
   }
 }

@@ -14,6 +14,7 @@ import { ProtectUnlockTool } from "@/components/tools/protect-unlock-tool";
 import { PdfToWordTool } from "@/components/tools/pdf-to-word-tool";
 import { PdfToExcelTool } from "@/components/tools/pdf-to-excel-tool";
 import { CompressPdfTool } from "@/components/tools/compress-pdf-tool";
+import { ModifyPdfTool } from "@/components/tools/modify-pdf-tool";
 
 export function ToolPageClient({ slug }: { slug: string }) {
   const tool = getToolBySlug(slug);
@@ -44,6 +45,8 @@ export function ToolPageClient({ slug }: { slug: string }) {
         return <PdfToExcelTool />;
       case "comprimir-pdf":
         return <CompressPdfTool />;
+      case "modificar-pdf":
+        return <ModifyPdfTool />;
       default:
         return null;
     }

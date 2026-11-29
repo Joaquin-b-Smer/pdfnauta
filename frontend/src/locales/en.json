@@ -15,7 +15,7 @@
   },
   "betaBanner": {
     "title": "PDFNauta by JoApps — 100% in your browser:",
-    "beforeLocal": "no sign-up, no watermarks, and no sleeping servers. All 10 tools run",
+    "beforeLocal": "no sign-up, no watermarks, and no sleeping servers. All 11 tools run",
     "localHighlight": "100% on your device",
     "middle": "with complete privacy and",
     "limit": "zero file uploads",
@@ -27,7 +27,7 @@
     "titleBefore": "Master your",
     "titleAccent": "PDF",
     "titleAfter": "documents with no sign-up or waiting.",
-    "subtitleBefore": "10 essential tools that run",
+    "subtitleBefore": "11 essential tools that run",
     "subtitleStrong": "100% in your browser & phone",
     "subtitleAfter": "without uploading files to any server: convert PDF to Word with automatic OCR, extract tables to Excel, compress, merge, sign, and protect instantly.",
     "badgeLocal": "100% on your device",
@@ -48,7 +48,7 @@
     "searchAria": "Search tools",
     "clearSearchAria": "Clear search",
     "emptyTitle": "No tools matched",
-    "emptyReset": "View all 10 available tools",
+    "emptyReset": "View all 11 available tools",
     "badgeLocal": "Local • 100% Private",
     "openAction": "Open"
   },
@@ -124,6 +124,13 @@
       "shortTitle": "Compress",
       "description": "Reduce PDF file size choosing from 3 compression levels (Extreme, Recommended, Low) directly in your browser.",
       "highlights": ["3 compression levels", "Savings percentage", "100% local & private"]
+    },
+    "modificar-pdf": {
+      "title": "PDF Modifier",
+      "shortTitle": "Modify PDF",
+      "description": "Edit words, titles, amounts, or dates directly on the original PDF while preserving typography, colors, and layout.",
+      "pageSubtitle": "Find and replace text or click any word directly on the PDF while keeping original typography, images, and pagination.",
+      "highlights": ["Direct editing", "Before / After", "Matches typography"]
     }
   },
   "footer": {

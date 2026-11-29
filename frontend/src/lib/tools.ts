@@ -17,7 +17,8 @@ export type ToolIconName =
   | "lock"
   | "pdf-word"
   | "pdf-excel"
-  | "compress";
+  | "compress"
+  | "modify";
 
 export interface PdfToolMeta {
   slug: string;
@@ -184,6 +185,22 @@ export const PDF_TOOLS: PdfToolMeta[] = [
     acceptLabel: "Archivo PDF",
     supportsPdfSmartDrop: true,
     highlights: ["3 niveles de compresión", "Porcentaje de ahorro", "100% local y privado"],
+  },
+  {
+    slug: "modificar-pdf",
+    title: "Modificador de PDF",
+    shortTitle: "Modificar PDF",
+    description:
+      "Editá palabras, títulos, valores o fechas directamente sobre el PDF original conservando tipografía, colores y diseño.",
+    pageSubtitle:
+      "Buscá y reemplazá texto o hacé clic sobre cualquier palabra del PDF manteniendo tipografía, imágenes y paginación originales.",
+    category: "organizar",
+    execution: "local",
+    icon: "modify",
+    accept: ".pdf,application/pdf",
+    acceptLabel: "Archivo PDF",
+    supportsPdfSmartDrop: true,
+    highlights: ["Edición directa", "Antes / Después", "Respeta tipografía"],
   },
 ];
 
