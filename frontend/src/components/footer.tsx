@@ -11,6 +11,9 @@ import {
   Loader2,
   Mail,
   Sparkles,
+  Globe,
+  AudioWaveform,
+  ExternalLink,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -34,6 +37,55 @@ export function Footer() {
   const { language, t } = useLanguage();
   const [openFeedback, setOpenFeedback] = React.useState(false);
   const [openWhatsNew, setOpenWhatsNew] = React.useState(false);
+
+  const langSuffix = language === "en" ? "/en" : "";
+  const ecosystemTitle =
+    language === "en"
+      ? "More free tools in the JoApps ecosystem"
+      : "Más herramientas gratuitas del ecosistema JoApps";
+
+  const sisterApps =
+    language === "en"
+      ? [
+          {
+            href: `https://joapps.com.ar${langSuffix}`,
+            name: "JoApps",
+            desc: "Central hub of 100% free digital tools",
+            Icon: Globe,
+          },
+          {
+            href: `https://stemnauta.joapps.com.ar${langSuffix}`,
+            name: "StemNauta",
+            desc: "AI 5-stem music separator & smart metronome in browser",
+            Icon: AudioWaveform,
+          },
+          {
+            href: `https://convernauta.joapps.com.ar${langSuffix}`,
+            name: "ConverNauta",
+            desc: "100% local image, video & audio converter in your browser",
+            Icon: Compass,
+          },
+        ]
+      : [
+          {
+            href: `https://joapps.com.ar${langSuffix}`,
+            name: "JoApps",
+            desc: "Portal central de herramientas digitales 100% gratuitas",
+            Icon: Globe,
+          },
+          {
+            href: `https://stemnauta.joapps.com.ar${langSuffix}`,
+            name: "StemNauta",
+            desc: "Separá canciones en 5 pistas con IA y metrónomo inteligente",
+            Icon: AudioWaveform,
+          },
+          {
+            href: `https://convernauta.joapps.com.ar${langSuffix}`,
+            name: "ConverNauta",
+            desc: "Conversor 100% local de imágenes, video y audio en tu navegador",
+            Icon: Compass,
+          },
+        ];
 
   return (
     <>
@@ -85,9 +137,51 @@ export function Footer() {
             </div>
           </div>
 
-          <div className="mt-8 flex flex-col items-start justify-between gap-2 border-t border-border/70 pt-6 text-xs text-muted-foreground sm:flex-row sm:items-center">
+          {/* Cross-Ecosystem Interlinking */}
+          <div className="mt-8 border-t border-border/70 pt-6">
+            <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+              {ecosystemTitle}
+            </p>
+            <nav
+              aria-label={ecosystemTitle}
+              className="mt-3 grid gap-3 sm:grid-cols-3"
+            >
+              {sisterApps.map(({ href, name, desc, Icon }) => (
+                <a
+                  key={name}
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="group flex items-start gap-3 rounded-xl border border-border bg-background/70 p-3.5 transition-all hover:border-[#FACC15]/60 hover:bg-card"
+                >
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#FACC15]/12 text-[#CA8A04] ring-1 ring-[#FACC15]/25 transition-colors group-hover:bg-[#FACC15] group-hover:text-[#0A0A0A] dark:text-[#FACC15]">
+                    <Icon className="h-4 w-4" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-2 text-xs font-bold text-foreground group-hover:text-[#CA8A04] dark:group-hover:text-[#FACC15]">
+                      {name}
+                      <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-snug text-muted-foreground">
+                      {desc}
+                    </span>
+                  </span>
+                </a>
+              ))}
+            </nav>
+          </div>
+
+          <div className="mt-6 flex flex-col items-start justify-between gap-2 border-t border-border/70 pt-6 text-xs text-muted-foreground sm:flex-row sm:items-center">
             <p>
-              © {new Date().getFullYear()} <strong className="text-foreground">JoApps</strong>{" "}
+              © {new Date().getFullYear()}{" "}
+              <a
+                href={`https://joapps.com.ar${langSuffix}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-foreground hover:text-[#CA8A04] dark:hover:text-[#FACC15]"
+              >
+                JoApps
+              </a>{" "}
               {t.footer.copyrightSuffix}
             </p>
             <p>{t.footer.bottomBadges}</p>

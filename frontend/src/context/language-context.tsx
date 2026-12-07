@@ -1,8 +1,10 @@
 "use client";
 
 import * as React from "react";
+import { usePathname, useRouter } from "next/navigation";
 import es from "@/locales/es.json";
 import en from "@/locales/en.json";
+import { getLocalizedPathForLanguage } from "@/lib/seo";
 
 export type Language = "es" | "en";
 export type Translations = typeof es;
@@ -20,36 +22,55 @@ interface LanguageContextValue {
   t: Translations;
 }
 
-const LanguageContext = React.createContext<LanguageContextValue | undefined>(undefined);
+const LanguageContext = React.createContext<LanguageContextValue | undefined>(
+  undefined
+);
+
+function detectLangFromPathname(pathname: string | null): Language {
+  if (pathname && (pathname === "/en" || pathname.startsWith("/en/"))) {
+    return "en";
+  }
+  return "es";
+}
 
 export function LanguageProvider({ children }: { children: React.ReactNode }) {
-  const [language, setLanguageState] = React.useState<Language>("es");
+  const pathname = usePathname();
+  const router = useRouter();
+  const pathLang = detectLangFromPathname(pathname);
+  const [language, setLanguageState] = React.useState<Language>(pathLang);
 
   React.useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(STORAGE_KEY);
-      if (saved === "es" || saved === "en") {
-        setLanguageState(saved);
-        document.documentElement.lang = saved;
-      } else {
-        document.documentElement.lang = "es";
-      }
-    } catch {
-      document.documentElement.lang = "es";
-    }
-  }, []);
-
-  const setLanguage = React.useCallback((next: Language) => {
-    setLanguageState(next);
+    setLanguageState(pathLang);
     if (typeof document !== "undefined") {
-      document.documentElement.lang = next;
+      document.documentElement.lang = pathLang;
     }
     try {
-      window.localStorage.setItem(STORAGE_KEY, next);
+      window.localStorage.setItem(STORAGE_KEY, pathLang);
     } catch {
-      // ignore storage errors (e.g. restricted private mode)
+      // ignore storage errors
     }
-  }, []);
+  }, [pathLang]);
+
+  const setLanguage = React.useCallback(
+    (next: Language) => {
+      setLanguageState(next);
+      if (typeof document !== "undefined") {
+        document.documentElement.lang = next;
+      }
+      try {
+        window.localStorage.setItem(STORAGE_KEY, next);
+      } catch {
+        // ignore storage errors
+      }
+      if (pathname) {
+        const nextPath = getLocalizedPathForLanguage(pathname, next);
+        if (nextPath !== pathname) {
+          router.push(nextPath);
+        }
+      }
+    },
+    [pathname, router]
+  );
 
   const value = React.useMemo<LanguageContextValue>(
     () => ({

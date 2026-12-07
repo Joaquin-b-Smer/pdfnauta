@@ -12,9 +12,13 @@ import { APP_VERSION } from "@/config/version";
 
 export function Navbar() {
   const { resolvedTheme, setTheme } = useTheme();
-  const { t } = useLanguage();
+  const { language, t } = useLanguage();
   const [mounted, setMounted] = React.useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
+
+  const homeHref = language === "en" ? "/en" : "/";
+  const joappsHref =
+    language === "en" ? "https://joapps.com.ar/en" : "https://joapps.com.ar";
 
   React.useEffect(() => setMounted(true), []);
 
@@ -26,9 +30,9 @@ export function Navbar() {
         {/* Left: Clickable JoApps PNG logo -> joapps.com.ar */}
         <div className="justify-self-start">
           <a
-            href="https://joapps.com.ar"
-            title="Volver a JoApps"
-            aria-label="Volver a JoApps"
+            href={joappsHref}
+            title={language === "en" ? "Back to JoApps" : "Volver a JoApps"}
+            aria-label={language === "en" ? "Back to JoApps" : "Volver a JoApps"}
             className="group relative inline-flex shrink-0 items-center rounded-lg bg-zinc-950 px-2 py-1 transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] dark:bg-transparent dark:p-0"
           >
             {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -40,14 +44,14 @@ export function Navbar() {
               className="h-6 w-auto object-contain sm:h-8 md:h-9"
             />
             <span className="pointer-events-none absolute left-0 top-full z-50 mt-2 hidden whitespace-nowrap rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-semibold text-foreground opacity-0 shadow-lg transition-opacity duration-150 group-hover:opacity-100 md:block">
-              Volver a JoApps
+              {language === "en" ? "Back to JoApps" : "Volver a JoApps"}
             </span>
           </a>
         </div>
 
         {/* Center: PDFNauta logo + V1.0 + by JoApps + subtitle */}
         <Link
-          href="/"
+          href={homeHref}
           onClick={() => setMobileMenuOpen(false)}
           className="group flex min-w-0 items-center justify-center gap-2 justify-self-center text-center focus:outline-none sm:gap-3"
         >
@@ -136,7 +140,7 @@ export function Navbar() {
             </div>
 
             <Link
-              href="/"
+              href={homeHref}
               onClick={() => setMobileMenuOpen(false)}
               className="rounded-xl px-3 py-2 text-sm font-semibold text-foreground transition-colors hover:bg-secondary"
             >

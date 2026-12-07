@@ -5,9 +5,23 @@ import { Navbar, BetaNoticeBanner } from "@/components/navbar";
 import { Footer } from "@/components/footer";
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://pdfnauta.joapps.com.ar"),
   title: "PDFNauta by JoApps — Suite PDF 100% Local, Rápida y Gratuita",
   description:
     "Convierte PDF a Word con OCR, extrae tablas a Excel, comprime, une, separa, organiza, firma y protege PDFs 100% en tu navegador y celular sin subir archivos a ningún servidor.",
+  robots: {
+    index: true,
+    follow: true,
+  },
+  openGraph: {
+    type: "website",
+    siteName: "PDFNauta by JoApps",
+    images: [{ url: "/og-cover.png", width: 1200, height: 630, alt: "PDFNauta by JoApps" }],
+  },
+  twitter: {
+    card: "summary_large_image",
+    images: ["/og-cover.png"],
+  },
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
