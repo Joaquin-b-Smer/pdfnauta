@@ -7,6 +7,7 @@ import { Moon, Sun, Compass, Sparkles, Info, X, Menu } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { LanguageToggle } from "@/components/language-toggle";
+import { SupportPill } from "@/components/support-prompt";
 import { useLanguage } from "@/context/language-context";
 import { APP_VERSION } from "@/config/version";
 
@@ -86,6 +87,8 @@ export function Navbar() {
             <span>{t.navbar.betaFull}</span>
           </Badge>
 
+          <SupportPill lang={language} appName="PDFNauta" />
+
           <LanguageToggle />
 
           <Button
@@ -146,6 +149,14 @@ export function Navbar() {
             >
               {t.navbar.allToolsLink}
             </Link>
+
+            <SupportPill
+              lang={language}
+              appName="PDFNauta"
+              variant="mobile"
+              placement="mobile_menu_pill"
+              onAfterClick={() => setMobileMenuOpen(false)}
+            />
 
             <div className="flex items-center justify-between rounded-xl border border-border/70 bg-card/60 px-3 py-2.5">
               <span className="text-xs font-medium text-muted-foreground">

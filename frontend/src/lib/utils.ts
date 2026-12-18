@@ -27,6 +27,11 @@ export function downloadBlob(blob: Blob, filename: string): void {
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("joapps:support-trigger", { detail: { delayMs: 1800 } })
+    );
+  }
 }
 
 export function hexToRgbNormalized(hex: string): { r: number; g: number; b: number } {

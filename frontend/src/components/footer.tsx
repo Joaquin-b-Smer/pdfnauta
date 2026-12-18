@@ -18,6 +18,7 @@ import {
   Mic,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { SupportToast } from "@/components/support-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/card";
 import { PDF_TOOLS } from "@/lib/tools";
@@ -236,6 +237,14 @@ export function Footer() {
 
       {openWhatsNew && <WhatsNewModal onClose={() => setOpenWhatsNew(false)} />}
       {openFeedback && <FeedbackModal onClose={() => setOpenFeedback(false)} />}
+      <SupportToast
+        lang={language}
+        appName="PDFNauta"
+        titleEs="¡Tu archivo ya se descargó!"
+        titleEn="Your file is downloaded!"
+        bodyEs="PDFNauta funciona 100% en tu navegador, gratis y sin marcas de agua. Si te sirvió, podés apoyarnos."
+        bodyEn="PDFNauta runs 100% in your browser, free and watermark-free. If it helped, support us."
+      />
     </>
   );
 }
