@@ -82,7 +82,7 @@ export function Navbar() {
 
         {/* Right: Desktop controls */}
         <div className="hidden items-center gap-2.5 justify-self-end md:flex lg:gap-3">
-          <Badge variant="beta" className="hidden py-1 text-xs xl:inline-flex">
+          <Badge variant="beta" className="hidden whitespace-nowrap py-1 text-xs 2xl:inline-flex">
             <Sparkles className="h-3.5 w-3.5 shrink-0" />
             <span>{t.navbar.betaFull}</span>
           </Badge>
@@ -219,7 +219,7 @@ export function BetaNoticeBanner() {
             {t.betaBanner.beforeLocal}{" "}
             <span className="font-medium text-emerald-700 dark:text-emerald-400">
               {t.betaBanner.localHighlight}
-            </span>
+            </span>{" "}
             {t.betaBanner.middle}{" "}
             <strong className="font-semibold">{t.betaBanner.limit}</strong>{" "}
             {t.betaBanner.after}
