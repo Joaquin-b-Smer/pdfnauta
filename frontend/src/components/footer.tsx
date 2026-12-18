@@ -14,6 +14,7 @@ import {
   Globe,
   AudioWaveform,
   ExternalLink,
+  Home,
   Mic,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -72,6 +73,12 @@ export function Footer() {
             desc: "100% local Whisper AI speech-to-text & subtitles in browser",
             Icon: Mic,
           },
+          {
+            href: `https://modinauta.joapps.com.ar${langSuffix}`,
+            name: "ModiNauta",
+            desc: "Free AI room & space makeover with Before/After & budget",
+            Icon: Home,
+          },
         ]
       : [
           {
@@ -97,6 +104,12 @@ export function Footer() {
             name: "VozNauta",
             desc: "Transcriptor de voz a texto 100% local con Whisper IA",
             Icon: Mic,
+          },
+          {
+            href: `https://modinauta.joapps.com.ar${langSuffix}`,
+            name: "ModiNauta",
+            desc: "Rediseño de espacios con IA gratis, Antes/Después y presupuesto",
+            Icon: Home,
           },
         ];
 
@@ -157,7 +170,7 @@ export function Footer() {
             </p>
             <nav
               aria-label={ecosystemTitle}
-              className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
+              className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-5"
             >
               {sisterApps.map(({ href, name, desc, Icon }) => (
                 <a
