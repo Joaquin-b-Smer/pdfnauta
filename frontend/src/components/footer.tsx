@@ -14,6 +14,7 @@ import {
   Globe,
   AudioWaveform,
   ExternalLink,
+  Mic,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -65,6 +66,12 @@ export function Footer() {
             desc: "100% local image, video & audio converter in your browser",
             Icon: Compass,
           },
+          {
+            href: `https://voznauta.joapps.com.ar${langSuffix}`,
+            name: "VozNauta",
+            desc: "100% local Whisper AI speech-to-text & subtitles in browser",
+            Icon: Mic,
+          },
         ]
       : [
           {
@@ -84,6 +91,12 @@ export function Footer() {
             name: "ConverNauta",
             desc: "Conversor 100% local de imágenes, video y audio en tu navegador",
             Icon: Compass,
+          },
+          {
+            href: `https://voznauta.joapps.com.ar${langSuffix}`,
+            name: "VozNauta",
+            desc: "Transcriptor de voz a texto 100% local con Whisper IA",
+            Icon: Mic,
           },
         ];
 
@@ -144,7 +157,7 @@ export function Footer() {
             </p>
             <nav
               aria-label={ecosystemTitle}
-              className="mt-3 grid gap-3 sm:grid-cols-3"
+              className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
             >
               {sisterApps.map(({ href, name, desc, Icon }) => (
                 <a
