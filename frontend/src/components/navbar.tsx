@@ -128,6 +128,14 @@ export function Navbar() {
         </div>
       </div>
 
+      {/* Slim mobile bar with Donate */}
+      <div className="flex items-center justify-between gap-2 border-t border-border/70 px-3 py-1.5 md:hidden">
+        <span className="truncate text-[11px] font-medium text-muted-foreground">
+          {language === "en" ? "100% free · No sign-up" : "100% gratis · Sin registro"}
+        </span>
+        <SupportPill lang={language} appName="PDFNauta" placement="mobile_header_pill" />
+      </div>
+
       {/* Mobile collapsible dropdown menu */}
       {mobileMenuOpen && (
         <div className="border-t border-border/80 bg-background/95 px-4 py-4 backdrop-blur-md md:hidden">
