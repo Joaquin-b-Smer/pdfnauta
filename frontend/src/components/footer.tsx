@@ -224,7 +224,34 @@ export function Footer() {
               </a>{" "}
               {t.footer.copyrightSuffix}
             </p>
-            <p>{t.footer.bottomBadges}</p>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <a
+                href={language === "en" ? "https://joapps.com.ar/en/privacy" : "https://joapps.com.ar/privacidad"}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="transition-colors hover:text-[#CA8A04] dark:hover:text-[#FACC15]"
+              >
+                {language === "en" ? "Privacy" : "Privacidad"}
+              </a>
+              <a
+                href={language === "en" ? "https://joapps.com.ar/en/terms" : "https://joapps.com.ar/terminos"}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="transition-colors hover:text-[#CA8A04] dark:hover:text-[#FACC15]"
+              >
+                {language === "en" ? "Terms" : "Términos"}
+              </a>
+              <a
+                href={`https://joapps.com.ar${langSuffix}#contacto`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="transition-colors hover:text-[#CA8A04] dark:hover:text-[#FACC15]"
+              >
+                {language === "en" ? "Contact" : "Contacto"}
+              </a>
+              <span aria-hidden="true">•</span>
+              <p>{t.footer.bottomBadges}</p>
+            </div>
           </div>
 
           <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-4 text-[11px] text-muted-foreground">
